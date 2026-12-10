@@ -50,6 +50,11 @@ CONFIG_FILE = Path.home() / ".reconweave_config.json"
 STATUS_DEFAULT = "200,301,302,303,307,308,401,403,500"
 MAX_SAVED_CONTENT_PER_PAGE = 50_000
 MAX_SAVED_CONTENT_TOTAL = 5_000_000
+MAX_WORDLIST_LINE_CHARS = 4096
+MAX_WORDLIST_ENTRY_CHARS = 512
+MAX_WORDLIST_SCAN_LINES = 2_000_000
+WORDLIST_PROGRESS_INTERVAL = 25000
+MAX_BRUTE_RESULT_ROWS = 2500
 
 BUILTIN_WORDLIST = [
     "admin", "administrator", "login", "signin", "signup", "register", "logout",
@@ -514,6 +519,45 @@ def parse_status_list(text):
         if part.isdigit() and 100 <= int(part) <= 599:
             out.add(int(part))
     return out or {200}
+
+
+def parse_integer_ranges(value, minimum=0, maximum=2_147_483_647):
+    """Parse comma-separated integers/ranges, such as 404,500-599."""
+    ranges = []
+    for raw in str(value or "").split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part)
+        if not match:
+            raise ValueError(f"Invalid numeric range: {part!r}")
+        start = int(match.group(1))
+        end = int(match.group(2) or start)
+        if start > end or start < minimum or end > maximum:
+            raise ValueError(f"Numeric range is outside the allowed bounds: {part!r}")
+        ranges.append((start, end))
+    return ranges
+
+
+def value_in_ranges(value, ranges):
+    return any(start <= int(value) <= end for start, end in ranges)
+
+
+def parse_extensions(value):
+    """Return validated extensions with leading dots, preserving input order."""
+    extensions = []
+    seen = set()
+    for raw in str(value or "").replace(";", ",").split(","):
+        extension = raw.strip().lstrip(".")
+        if not extension:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9]{1,12}", extension):
+            raise ValueError(f"Invalid file extension: {raw!r}")
+        normalized = "." + extension.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            extensions.append(normalized)
+    return extensions
 
 
 def dot_escape(value):
@@ -1277,36 +1321,94 @@ class BruteEngine:
     def stop(self):
         self.stop_event.set()
 
-    def load_wordlist(self, ref):
+    def iter_wordlist(self, ref, mode="directory", respect_stop=True):
+        """Yield wordlist entries one line at a time with bounded line buffering."""
         ref = (ref or "").strip()
-        if not ref or ref == "builtin:common":
-            return BUILTIN_WORDLIST[:]
-        path_value = self.app.wordlists.get(ref, ref)
-        if not path_value or path_value == "builtin:common":
-            return BUILTIN_WORDLIST[:]
-        p = Path(path_value).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Wordlist not found: {p}")
-        return [line.strip() for line in p.read_text(errors="ignore").splitlines()
-                if line.strip() and not line.lstrip().startswith("#")]
+        defaults = {
+            "directory": ("builtin:common", BUILTIN_WORDLIST, "wordlists"),
+            "subdomain": ("builtin:subdomains", SUBDOMAIN_WORDLIST, "subdomain_wordlists"),
+            "vhost": ("builtin:subdomains", SUBDOMAIN_WORDLIST, "vhost_wordlists"),
+        }
+        if mode not in defaults:
+            raise ValueError(f"Unsupported wordlist mode: {mode}")
+        builtin_ref, builtin_words, registry_name = defaults[mode]
+        registry = getattr(self.app, registry_name, {}) or {}
+        if not ref or ref == builtin_ref:
+            yield from builtin_words
+            return
+
+        path_value = registry.get(ref, ref)
+        if not path_value or path_value == builtin_ref:
+            yield from builtin_words
+            return
+        path = Path(path_value).expanduser()
+        if not path.is_file():
+            label = {"directory": "Wordlist", "subdomain": "Subdomain wordlist", "vhost": "VHost wordlist"}[mode]
+            raise FileNotFoundError(f"{label} not found: {path}")
+
+        scanned = 0
+        skipped_long = 0
+        with path.open("r", encoding="utf-8-sig", errors="replace", buffering=1024 * 1024) as stream:
+            while scanned < MAX_WORDLIST_SCAN_LINES:
+                if respect_stop and self.stop_event.is_set():
+                    break
+                raw = stream.readline(MAX_WORDLIST_LINE_CHARS + 1)
+                if not raw:
+                    break
+                scanned += 1
+                if len(raw) > MAX_WORDLIST_LINE_CHARS:
+                    skipped_long += 1
+                    # Drain the remainder of an oversized line in bounded chunks.
+                    while raw and not raw.endswith(("\n", "\r")):
+                        raw = stream.readline(MAX_WORDLIST_LINE_CHARS + 1)
+                    continue
+                word = raw.strip()
+                if word and not word.startswith("#"):
+                    yield word
+                if scanned % WORDLIST_PROGRESS_INTERVAL == 0:
+                    self.app.ui_queue.put(("wordlist_load_progress", (mode, scanned)))
+
+        if skipped_long:
+            self.log(f"Skipped {skipped_long:,} wordlist line(s) longer than {MAX_WORDLIST_LINE_CHARS:,} characters.")
+        if scanned >= MAX_WORDLIST_SCAN_LINES:
+            self.log(f"Wordlist read limit reached at {MAX_WORDLIST_SCAN_LINES:,} lines; remaining entries were not loaded.")
+        self.app.ui_queue.put(("wordlist_load_complete", (mode, scanned)))
+
+    def _materialize_wordlist_compat(self, ref, mode):
+        """Keep the legacy list API bounded for callers outside the scan controller."""
+        words = []
+        iterator = self.iter_wordlist(ref, mode, respect_stop=False)
+        try:
+            for word in iterator:
+                words.append(word)
+                if len(words) >= 100000:
+                    break
+        finally:
+            iterator.close()
+        return words
+
+    def load_wordlist(self, ref):
+        return self._materialize_wordlist_compat(ref, "directory")
 
     def load_subdomain_wordlist(self, ref):
-        ref = (ref or "").strip()
-        if not ref or ref == "builtin:subdomains":
-            return SUBDOMAIN_WORDLIST[:]
-        path_value = self.app.subdomain_wordlists.get(ref, ref)
-        if not path_value or path_value == "builtin:subdomains":
-            return SUBDOMAIN_WORDLIST[:]
-        p = Path(path_value).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Subdomain wordlist not found: {p}")
-        return [line.strip() for line in p.read_text(errors="ignore").splitlines()
-                if line.strip() and not line.lstrip().startswith("#")]
+        return self._materialize_wordlist_compat(ref, "subdomain")
+
+    def load_vhost_wordlist(self, ref):
+        return self._materialize_wordlist_compat(ref, "vhost")
+
+    def count_wordlist_entries(self, ref, mode):
+        """Count usable and valid lines without retaining the wordlist in memory."""
+        total = valid = 0
+        for word in self.iter_wordlist(ref, mode, respect_stop=False):
+            total += 1
+            if self._valid_word(word, mode):
+                valid += 1
+        return total, valid
 
     @staticmethod
     def _valid_word(raw, mode):
         word = str(raw or "").strip()
-        if not word or word.startswith("#") or "://" in word:
+        if not word or len(word) > MAX_WORDLIST_ENTRY_CHARS or word.startswith("#") or "://" in word:
             return None
         if mode in ("subdomain", "vhost"):
             if word.startswith(".") or word.endswith("."):
@@ -1338,6 +1440,49 @@ class BruteEngine:
             if len(prepared) >= max_items:
                 break
         return prepared
+
+    def _prepare_vhost_words(self, words, opts, max_items):
+        """Validate VHost entries and keep full-host entries inside the chosen scope."""
+        domain = normalize_hostname(opts.get("vhost_domain", ""))
+        append_domain = bool(opts.get("vhost_append_domain", True))
+        prepared = []
+        seen = set()
+        for raw in words:
+            word = self._valid_word(raw, "vhost")
+            if not word:
+                continue
+            try:
+                candidate = normalize_hostname(f"{word}.{domain}" if append_domain else word)
+            except ValueError:
+                continue
+            if append_domain:
+                in_scope = candidate.endswith("." + domain)
+            else:
+                in_scope = candidate == domain or candidate.endswith("." + domain)
+            if not in_scope or candidate in seen:
+                continue
+            seen.add(candidate)
+            prepared.append(word if append_domain else candidate)
+            if len(prepared) >= max_items:
+                break
+        return prepared
+
+    @staticmethod
+    def _expand_directory_words(words, extensions, add_slash, max_items):
+        expanded = []
+        seen = set()
+        for word in words:
+            candidates = [word] + [word + extension for extension in extensions]
+            for candidate in candidates:
+                if add_slash:
+                    candidate = candidate.rstrip("/") + "/"
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                expanded.append(candidate)
+                if len(expanded) >= max_items:
+                    return expanded
+        return expanded
 
     def start(self, bases, wordlist_ref, opts, mode="directory"):
         with self._state_lock:
@@ -1393,6 +1538,32 @@ class BruteEngine:
             self.log(f"Skipping subdomain base {raw_base!r}: {exc}")
             return None
 
+    def _validate_vhost_domain(self, raw_domain, target_origin):
+        """Validate a VHost suffix against the configured target's registrable domain."""
+        target = normalize_target_url(target_origin)
+        target_host = normalize_hostname(urlsplit(target).hostname or "")
+        try:
+            ipaddress.ip_address(target_host.strip("[]"))
+        except ValueError:
+            target_is_ip = False
+        else:
+            target_is_ip = True
+
+        domain = normalize_hostname(str(raw_domain or "").strip())
+        if target_is_ip:
+            if looks_like_public_suffix(domain):
+                raise ValueError("Enter a complete DNS domain for the IP target, not a public suffix.")
+            return domain
+
+        root_domain = registrable_root_domain(target_host)
+        if looks_like_public_suffix(domain) or not (
+            domain == target_host or domain == root_domain or domain.endswith("." + root_domain)
+        ):
+            raise ValueError(
+                f"VHost domain {domain!r} is outside the configured target scope ({root_domain})."
+            )
+        return domain
+
     def _normalize_directory_base(self, raw_base, target_origin, opts):
         try:
             target = normalize_target_url(target_origin)
@@ -1438,11 +1609,7 @@ class BruteEngine:
 
     def _controller(self, bases, wordlist_ref, opts, mode="directory"):
         try:
-            words = (self.load_subdomain_wordlist(wordlist_ref) if mode in ("subdomain", "vhost")
-                     else self.load_wordlist(wordlist_ref))
-            if not words:
-                self.log("No usable wordlist entries were found.")
-                return
+            self.app.ui_queue.put(("wordlist_loading", mode))
             target_origin = opts.get("target_origin") or "http://localhost/"
             try:
                 max_items = max(1, min(100000, int(opts.get("max_per_dir", 500))))
@@ -1450,10 +1617,40 @@ class BruteEngine:
             except ValueError as exc:
                 self.log(f"Invalid brute options: {exc}")
                 return
-            prepared_words = self._prepare_words(words, mode, max_items)
+
+            words = self.iter_wordlist(wordlist_ref, mode)
+            try:
+                if mode == "vhost":
+                    try:
+                        opts["vhost_domain"] = self._validate_vhost_domain(
+                            opts.get("vhost_domain", ""), target_origin
+                        )
+                        prepared_words = self._prepare_vhost_words(words, opts, max_items)
+                    except ValueError as exc:
+                        self.log(f"Invalid VHost domain/options: {exc}")
+                        return
+                else:
+                    prepared_words = self._prepare_words(words, mode, max_items)
+                    if mode == "directory":
+                        prepared_words = self._expand_directory_words(
+                            prepared_words,
+                            opts.get("directory_extensions", []),
+                            bool(opts.get("directory_add_slash", False)),
+                            max_items,
+                        )
+            finally:
+                # A candidate cap may end iteration before EOF; close the file now,
+                # before any network requests begin.
+                close_wordlist = getattr(words, "close", None)
+                if close_wordlist:
+                    close_wordlist()
+            if self.stop_event.is_set():
+                self.log("Wordlist loading stopped by user.")
+                return
             if not prepared_words:
                 self.log("No valid, unique wordlist entries remain after validation.")
                 return
+            self.app.ui_queue.put(("wordlist_loaded", (mode, len(prepared_words))))
 
             normalized = []
             seen = set()
@@ -1461,11 +1658,15 @@ class BruteEngine:
                 if mode == "subdomain":
                     nb = self._normalize_subdomain_base(base, target_origin)
                 elif mode == "vhost":
-                    domain_url = self._normalize_subdomain_base(base, target_origin)
-                    if domain_url:
-                        opts["vhost_domain"] = urlsplit(domain_url).hostname
+                    try:
+                        vhost_domain = self._validate_vhost_domain(opts.get("vhost_domain", ""), target_origin)
+                        domain_url = self._validate_vhost_domain(base, target_origin)
+                        if vhost_domain != domain_url:
+                            raise ValueError("VHost base and append-domain setting do not match.")
+                        opts["vhost_scope_domain"] = domain_url
                         nb = origin_from_url(target_origin)
-                    else:
+                    except ValueError as exc:
+                        self.log(f"Skipping VHost base {base!r}: {exc}")
                         nb = None
                 else:
                     nb = self._normalize_directory_base(base, target_origin, opts)
@@ -1519,12 +1720,16 @@ class BruteEngine:
             candidate = url
         elif mode == "vhost":
             try:
-                candidate = normalize_hostname(f"{word}.{opts.get('vhost_domain', '')}".strip("."))
+                domain = opts.get("vhost_domain", "")
+                candidate = normalize_hostname(
+                    f"{word}.{domain}" if opts.get("vhost_append_domain", True) else word
+                )
             except ValueError:
                 self.log(f"Skipped invalid VHost candidate: {word!r}")
                 return
-            if not opts.get("vhost_domain"):
-                self.log("VHost probe skipped because no validated domain suffix is configured.")
+            scope_domain = opts.get("vhost_scope_domain") or domain
+            if not scope_domain or not (candidate == scope_domain or candidate.endswith("." + scope_domain)):
+                self.log(f"Skipped VHost candidate outside the configured domain scope: {candidate}")
                 return
             url = base
             host_header = candidate
@@ -1548,12 +1753,21 @@ class BruteEngine:
             self.sent_requests += 1
             sent = self.sent_requests
             total = self.total_requests
-        self.app.ui_queue.put(("brute_progress", (sent, total)))
+        if sent == 1 or sent == total or sent % 25 == 0:
+            self.app.ui_queue.put(("brute_progress", (sent, total)))
         res = http_request(url, ua, timeout=timeout, verify=verify, max_bytes=4096,
                            follow_redirects=False, proxy_url=proxy_url, extra_headers=extra_headers)
         status = res.get("status", 0)
         length = res.get("length", 0)
         location = res.get("location", "")
+        if mode == "vhost":
+            excluded_statuses = opts.get("vhost_exclude_status_ranges", [])
+            excluded_lengths = opts.get("vhost_exclude_length_ranges", [])
+            compare_length = int(length or 0)
+            if opts.get("vhost_exclude_hostname_length", False):
+                compare_length = max(0, compare_length - len(candidate))
+            if value_in_ranges(status, excluded_statuses) or value_in_ranges(compare_length, excluded_lengths):
+                return
         note = "interesting" if status in interesting else "error" if status == 0 else "redirect" if 300 <= status < 400 else ""
         if log_all or note:
             extra = f" -> {location}" if location and note in ("redirect", "interesting") else ""
@@ -1569,7 +1783,9 @@ class BruteEngine:
             }
             with self._counter_lock:
                 self.results.append(result_data)
-            self.app.ui_queue.put(("brute_result", result_data))
+                result_count = len(self.results)
+            if result_count == 1 or result_count % 100 == 0:
+                self.app.ui_queue.put(("brute_result", result_count))
 
     def _brute_base(self, base, words, opts, mode="directory"):
         self.log(f"Bruting {base}")
@@ -1850,6 +2066,7 @@ class ReconWeaveApp:
         self.ui_queue = queue.Queue()
         self.wordlists = {}
         self.subdomain_wordlists = {}
+        self.vhost_wordlists = {}
         self.load_config()
         self.crawler = Crawler(self)
         self.bruter = BruteEngine(self)
@@ -1891,6 +2108,8 @@ class ReconWeaveApp:
         self.brute_statuses_var = tk.StringVar(value=STATUS_DEFAULT)
         self.brute_mode_var = tk.StringVar(value="sequential")
         self.brute_log_all_var = tk.BooleanVar(value=False)
+        self.directory_extensions_var = tk.StringVar(value="")
+        self.directory_add_slash_var = tk.BooleanVar(value=False)
         self.subdomain_wordlist_var = tk.StringVar(value="builtin:subdomains")
         self.subdomain_target_var = tk.StringVar(value="")
         self.osint_target_summary_var = tk.StringVar(value="OSINT uses the target from Target Configuration.")
@@ -1900,10 +2119,16 @@ class ReconWeaveApp:
         self.wl_path_var = tk.StringVar()
         self.sub_wl_name_var = tk.StringVar()
         self.sub_wl_path_var = tk.StringVar()
+        self.vhost_wl_name_var = tk.StringVar()
+        self.vhost_wl_path_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Ready. Confirm authorization before active testing.")
         self.stats_var = tk.StringVar(value="Pages: 0 | Dirs: 0 | Params: 0 | Links: 0")
         self.brute_progress_var = tk.StringVar(value="0 / 0 requests sent")
+        self.brute_loading_var = tk.StringVar(value="Wordlist idle")
+        self.wordlist_loading_status_var = tk.StringVar(value="Wordlist library ready. Imports are streamed during use.")
         self.brute_progress_bar_var = tk.DoubleVar(value=0)
+        self.wordlist_test_active = False
+        self._brute_refresh_job = None
 
         self.results_view_mode = tk.StringVar(value="grouped")
         self.results_search_var = tk.StringVar()
@@ -1915,6 +2140,12 @@ class ReconWeaveApp:
         self.brute_status_filter_var = tk.StringVar(value="Any status")
         self.brute_filter_status_var = tk.StringVar(value="No brute results yet")
         self.vhost_wordlist_var = tk.StringVar(value="builtin:subdomains")
+        self.vhost_append_domain_var = tk.BooleanVar(value=True)
+        self.vhost_domain_var = tk.StringVar(value="")
+        self.vhost_preview_var = tk.StringVar(value="Enable append-domain to preview the Host pattern.")
+        self.vhost_exclude_status_var = tk.StringVar(value="")
+        self.vhost_exclude_length_var = tk.StringVar(value="")
+        self.vhost_exclude_hostname_length_var = tk.BooleanVar(value=False)
         self.graph_style_var = tk.StringVar(value="OSINT Radial (interactive)")
 
         self.theme_fg = "#c9d1d9"
@@ -1942,6 +2173,8 @@ class ReconWeaveApp:
         self.osint_structured = {}
 
         self.target_var.trace_add("write", self.on_target_changed)
+        self.vhost_domain_var.trace_add("write", lambda *_: self.update_vhost_preview())
+        self.vhost_append_domain_var.trace_add("write", lambda *_: self.update_vhost_preview())
         self._update_target_summaries()
         self.build_ui()
         self.root.after(120, self.process_queue)
@@ -1984,6 +2217,9 @@ class ReconWeaveApp:
     def _update_target_summaries(self):
         base_domain = self._derived_subdomain_base()
         self.subdomain_target_var.set(base_domain or "Requires a valid DNS hostname")
+        if hasattr(self, "vhost_domain_var"):
+            self.vhost_domain_var.set(base_domain)
+        self.update_vhost_preview()
         try:
             target = normalize_target_url(self.target_var.get())
             same_osint_origin = False
@@ -2003,11 +2239,21 @@ class ReconWeaveApp:
         except ValueError:
             self.osint_target_summary_var.set("Set a valid target in Crawl → Target Configuration.")
 
+    def update_vhost_preview(self):
+        domain = self.vhost_domain_var.get().strip() if hasattr(self, "vhost_domain_var") else ""
+        if self.vhost_append_domain_var.get() and domain:
+            self.vhost_preview_var.set(f"$payload$.{domain}")
+        elif self.vhost_append_domain_var.get():
+            self.vhost_preview_var.set("Set a valid DNS domain to append to each payload.")
+        else:
+            self.vhost_preview_var.set("Fully qualified hostnames are read as-is from the VHost wordlist.")
+
     def on_target_changed(self, *_):
         self.auth_var.set(False)
         self._update_target_summaries()
 
     def load_config(self):
+        has_vhost_wordlist_config = False
         try:
             if CONFIG_FILE.exists():
                 data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -2016,12 +2262,23 @@ class ReconWeaveApp:
                         self.wordlists = data["wordlists"]
                     if isinstance(data.get("subdomain_wordlists"), dict):
                         self.subdomain_wordlists = data["subdomain_wordlists"]
+                    if isinstance(data.get("vhost_wordlists"), dict):
+                        self.vhost_wordlists = data["vhost_wordlists"]
+                        has_vhost_wordlist_config = True
         except Exception: pass
         if not self.wordlists: self.wordlists = {"common": "builtin:common"}
         if not self.subdomain_wordlists: self.subdomain_wordlists = {"subdomains": "builtin:subdomains"}
+        # Migrate the older shared DNS/VHost registry without losing saved lists.
+        if not has_vhost_wordlist_config:
+            self.vhost_wordlists = dict(self.subdomain_wordlists)
 
     def save_config(self):
-        try: CONFIG_FILE.write_text(json.dumps({"wordlists": self.wordlists, "subdomain_wordlists": self.subdomain_wordlists}, indent=2), encoding="utf-8")
+        try:
+            CONFIG_FILE.write_text(json.dumps({
+                "wordlists": self.wordlists,
+                "subdomain_wordlists": self.subdomain_wordlists,
+                "vhost_wordlists": self.vhost_wordlists,
+            }, indent=2), encoding="utf-8")
         except Exception as e: messagebox.showerror(APP_NAME, f"Could not save config: {e}")
 
     def apply_theme(self, theme_name):
@@ -2086,11 +2343,28 @@ class ReconWeaveApp:
         style.configure('TNotebook', background=bg, bordercolor=border_color)
         style.configure('TNotebook.Tab', background=tab_bg, foreground=fg, padding=[14, 8], bordercolor=border_color, font=("Segoe UI", 10, "bold"))
         style.map('TNotebook.Tab', background=[('selected', tab_selected_bg)], foreground=[('selected', fg)], expand=[('selected', [1, 1, 1, 0])])
+        style.configure("Hidden.TNotebook", background=bg, borderwidth=0, tabmargins=0)
+        style.layout("Hidden.TNotebook", [("Notebook.client", {"sticky": "nswe"})])
+        style.layout("Hidden.TNotebook.Tab", [])
+        style.configure("Header.TFrame", background=tab_bg)
+        style.configure("HeaderTitle.TLabel", background=tab_bg, foreground=self.theme_accent, font=("Segoe UI", 20, "bold"))
+        style.configure("HeaderSubtitle.TLabel", background=tab_bg, foreground=fg, font=("Segoe UI", 8, "bold"))
+        style.configure("HeaderStats.TLabel", background=tab_bg, foreground=fg, font=("Segoe UI", 9, "bold"))
+        style.configure("Sidebar.TFrame", background=tab_bg)
+        style.configure("NavHeading.TLabel", background=tab_bg, foreground=self.theme_accent, font=("Segoe UI", 10, "bold"))
+        style.configure("NavGroup.TLabel", background=tab_bg, foreground=fg, font=("Segoe UI", 8, "bold"))
+        style.configure("NavFootnote.TLabel", background=tab_bg, foreground=fg, font=("Segoe UI", 8))
+        style.configure("Nav.TButton", anchor="w", background=tab_bg, foreground=fg, padding=(12, 10), font=("Segoe UI", 9))
+        style.map("Nav.TButton", background=[("active", select_bg)], foreground=[("active", select_fg)])
+        style.configure("NavSelected.TButton", anchor="w", background=tab_selected_bg, foreground=self.theme_accent, padding=(12, 10), font=("Segoe UI", 9, "bold"))
+        style.map("NavSelected.TButton", background=[("active", tab_selected_bg)], foreground=[("active", self.theme_accent)])
+        style.configure("StatusBar.TLabel", background=tab_bg, foreground=fg, font=("Segoe UI", 9))
         style.configure('Treeview', background=tree_bg, foreground=tree_fg, fieldbackground=tree_bg, bordercolor=border_color, rowheight=30, font=("Consolas", 10))
         style.map('Treeview', background=[('selected', tree_selected_bg)], foreground=[('selected', tree_selected_fg)])
         style.configure('Treeview.Heading', background=tab_bg, foreground=fg, font=('Segoe UI', 10, 'bold'))
         style.configure("OSINT.Horizontal.TProgressbar", troughcolor=border_color, background=self.theme_accent, bordercolor=bg, lightcolor=self.theme_accent, darkcolor=self.theme_accent, thickness=16)
         style.configure("Brute.Horizontal.TProgressbar", troughcolor=border_color, background=self.theme_accent, bordercolor=bg, lightcolor=self.theme_accent, darkcolor=self.theme_accent, thickness=16)
+        style.configure("Wordlist.Horizontal.TProgressbar", troughcolor=border_color, background=self.theme_accent, bordercolor=bg, lightcolor=self.theme_accent, darkcolor=self.theme_accent, thickness=10)
 
         if hasattr(self, 'log_text'):
             self.log_text.configure(bg=text_bg, fg=text_fg, insertbackground=fg, selectbackground=select_bg, selectforeground=select_fg, font=("Consolas", 10))
@@ -2108,28 +2382,97 @@ class ReconWeaveApp:
             self.wordlist_box.configure(bg=text_bg, fg=text_fg, selectbackground=select_bg, selectforeground=select_fg, font=("Segoe UI", 10))
         if hasattr(self, 'subdomain_wordlist_box'):
             self.subdomain_wordlist_box.configure(bg=text_bg, fg=text_fg, selectbackground=select_bg, selectforeground=select_fg, font=("Segoe UI", 10))
+        if hasattr(self, 'vhost_wordlist_box'):
+            self.vhost_wordlist_box.configure(bg=text_bg, fg=text_fg, selectbackground=select_bg, selectforeground=select_fg, font=("Segoe UI", 10))
 
     def build_ui(self):
         self.root.title(f"{APP_NAME} - Attack Surface Mapper | {CREDIT}")
-        self.root.geometry("1380x850")
-        self.root.minsize(1000, 650)
+        self.root.geometry("1360x850")
+        self.root.minsize(1100, 700)
 
-        header = ttk.Frame(self.root, padding=(10, 6))
-        header.pack(fill="x")
-
-        ttk.Label(header, text="ReconWeave", font=("Segoe UI", 18, "bold"), foreground=self.theme_accent).pack(side="left")
-        ttk.Label(header, text=CREDIT, font=("Segoe UI", 9)).pack(side="left", padx=15)
-
-        theme_frame = ttk.Frame(header)
-        theme_frame.pack(side="right")
-        ttk.Label(theme_frame, text="Theme:").pack(side="left", padx=(0, 5))
         self.theme_var = tk.StringVar(value="Dark")
-        theme_combo = ttk.Combobox(theme_frame, textvariable=self.theme_var, values=["Light", "Dark", "Cyber"], state="readonly", width=10)
-        theme_combo.pack(side="left")
-        theme_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_theme(self.theme_var.get()))
+        shell = ttk.Frame(self.root, padding=12)
+        shell.pack(fill="both", expand=True)
 
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=6)
+        header = ttk.Frame(shell, padding=(18, 14), style="Header.TFrame")
+        header.pack(fill="x", pady=(0, 10))
+        brand = ttk.Frame(header, style="Header.TFrame")
+        brand.pack(side="left", fill="y")
+        ttk.Label(brand, text="RECONWEAVE", style="HeaderTitle.TLabel").pack(anchor="w")
+        ttk.Label(
+            brand,
+            text="ATTACK-SURFACE MAPPING  ·  CRAWLING  ·  PASSIVE OSINT",
+            style="HeaderSubtitle.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+
+        header_right = ttk.Frame(header, style="Header.TFrame")
+        header_right.pack(side="right", fill="y")
+        ttk.Label(header_right, textvariable=self.stats_var, style="HeaderStats.TLabel").pack(anchor="e", pady=(0, 6))
+        theme_row = ttk.Frame(header_right, style="Header.TFrame")
+        theme_row.pack(anchor="e")
+        ttk.Label(theme_row, text="THEME", style="HeaderSubtitle.TLabel").pack(side="left", padx=(0, 8))
+        theme_combo = ttk.Combobox(
+            theme_row, textvariable=self.theme_var, values=["Light", "Dark", "Cyber"],
+            state="readonly", width=10
+        )
+        theme_combo.pack(side="left")
+        theme_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_theme(self.theme_var.get()))
+
+        workspace = ttk.Frame(shell)
+        workspace.pack(fill="both", expand=True)
+        workspace.columnconfigure(1, weight=1)
+        workspace.rowconfigure(0, weight=1)
+
+        sidebar = ttk.Frame(workspace, style="Sidebar.TFrame", padding=(10, 12))
+        sidebar.grid(row=0, column=0, sticky="nsw", padx=(0, 10))
+        sidebar.configure(width=218)
+        sidebar.grid_propagate(False)
+        ttk.Label(sidebar, text="WORKSPACE", style="NavHeading.TLabel").pack(anchor="w", padx=8, pady=(4, 12))
+        self.nav_buttons = {}
+        navigation = [
+            ("MAP", [
+                ("⌖  Crawl & Target", "tab_crawl"),
+                ("▤  Results & Headers", "tab_results"),
+                ("⌕  Content Search", "tab_content"),
+            ]),
+            ("DISCOVER", [
+                ("⚡  Brute Session", "tab_brute"),
+                ("◎  OSINT & Dorking", "tab_osint"),
+            ]),
+            ("REVIEW", [
+                ("◆  Secrets & Creds", "tab_secrets"),
+                ("☷  Wordlists / Config", "tab_wordlists"),
+                ("◈  Graph & Tree View", "tab_diagram"),
+            ]),
+        ]
+        for heading, items in navigation:
+            ttk.Label(sidebar, text=heading, style="NavGroup.TLabel").pack(anchor="w", padx=8, pady=(10, 4))
+            for label, attr in items:
+                button = ttk.Button(
+                    sidebar, text=label, style="Nav.TButton",
+                    command=lambda name=attr: self.select_main_tab(getattr(self, name)),
+                )
+                button.pack(fill="x", pady=2)
+                self.nav_buttons[attr] = button
+        ttk.Separator(sidebar).pack(fill="x", pady=(18, 10))
+        ttk.Label(
+            sidebar,
+            text="Use only within written authorisation and the agreed scope.",
+            style="NavFootnote.TLabel", wraplength=180, justify="left",
+        ).pack(anchor="w", padx=8)
+
+        content = ttk.Frame(workspace)
+        content.grid(row=0, column=1, sticky="nsew")
+        content.rowconfigure(0, weight=1)
+        content.columnconfigure(0, weight=1)
+        style = ttk.Style(self.root)
+        try:
+            style.layout("Hidden.TNotebook.Tab", [])
+        except tk.TclError:
+            pass
+        self.notebook = ttk.Notebook(content, style="Hidden.TNotebook")
+        self.notebook.grid(row=0, column=0, sticky="nsew")
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _event: self._sync_main_navigation())
 
         self.tab_crawl = ttk.Frame(self.notebook)
         self.tab_results = ttk.Frame(self.notebook)
@@ -2140,14 +2483,14 @@ class ReconWeaveApp:
         self.tab_wordlists = ttk.Frame(self.notebook)
         self.tab_diagram = ttk.Frame(self.notebook)
 
-        self.notebook.add(self.tab_crawl, text="▶ Crawl")
-        self.notebook.add(self.tab_results, text="📊 Results & Headers")
-        self.notebook.add(self.tab_content, text="🔎 Content Search")
-        self.notebook.add(self.tab_brute, text="💥 Brute Session")
-        self.notebook.add(self.tab_osint, text="🌐 OSINT & Dorking")
-        self.notebook.add(self.tab_secrets, text="🔐 Secrets & Creds")
-        self.notebook.add(self.tab_wordlists, text="⚙ Wordlists / Config")
-        self.notebook.add(self.tab_diagram, text="🕸 Graph & Tree View")
+        self.notebook.add(self.tab_crawl, text="Crawl")
+        self.notebook.add(self.tab_results, text="Results & Headers")
+        self.notebook.add(self.tab_content, text="Content Search")
+        self.notebook.add(self.tab_brute, text="Brute Session")
+        self.notebook.add(self.tab_osint, text="OSINT & Dorking")
+        self.notebook.add(self.tab_secrets, text="Secrets & Creds")
+        self.notebook.add(self.tab_wordlists, text="Wordlists / Config")
+        self.notebook.add(self.tab_diagram, text="Graph & Tree View")
 
         self.build_crawl_tab()
         self.build_results_tab()
@@ -2158,10 +2501,26 @@ class ReconWeaveApp:
         self.build_wordlists_tab()
         self.build_diagram_tab()
 
-        status_bar = ttk.Label(self.root, textvariable=self.status_var, anchor="w", relief="sunken", padding=(8, 4))
+        status_bar = ttk.Label(
+            self.root, textvariable=self.status_var, anchor="w",
+            relief="flat", padding=(16, 8), style="StatusBar.TLabel"
+        )
         status_bar.pack(side="bottom", fill="x")
-
+        self.notebook.select(self.tab_crawl)
+        self._sync_main_navigation()
         self.apply_theme("Dark")
+
+    def select_main_tab(self, tab):
+        self.notebook.select(tab)
+        self._sync_main_navigation()
+
+    def _sync_main_navigation(self):
+        if not hasattr(self, "nav_buttons") or not hasattr(self, "notebook"):
+            return
+        selected = self.notebook.select()
+        for attr, button in self.nav_buttons.items():
+            tab = getattr(self, attr, None)
+            button.configure(style="NavSelected.TButton" if tab is not None and str(tab) == selected else "Nav.TButton")
 
     def show_unified_context_menu(self, event, url=None, path=None, extra_label=None, extra_cmd=None):
         menu = tk.Menu(self.root, tearoff=0)
@@ -2540,6 +2899,28 @@ class ReconWeaveApp:
         self.brute_start_all_btn = ttk.Button(dir_btns, text="▶ Brute All Found", command=self.start_brute_all)
         self.brute_start_all_btn.pack(side="left")
 
+        dir_options = ttk.LabelFrame(directory_tab, text="Directory wordlist and path options", padding=8)
+        dir_options.pack(fill="x", pady=(8, 0))
+        dir_wordlist_row = ttk.Frame(dir_options)
+        dir_wordlist_row.pack(fill="x", pady=3)
+        ttk.Label(dir_wordlist_row, text="Wordlist:").pack(side="left")
+        self.wordlist_combo = ttk.Combobox(
+            dir_wordlist_row, textvariable=self.brute_wordlist_var, width=34,
+            values=["builtin:common"], state="readonly"
+        )
+        self.wordlist_combo.pack(side="left", padx=6)
+        ttk.Button(dir_wordlist_row, text="⟳ Refresh", command=self.refresh_wordlist_ui).pack(side="left", padx=4)
+        ttk.Label(dir_wordlist_row, text="Extensions:").pack(side="left", padx=(16, 4))
+        ttk.Entry(dir_wordlist_row, textvariable=self.directory_extensions_var, width=22).pack(side="left")
+        ttk.Checkbutton(
+            dir_wordlist_row, text="Append trailing /", variable=self.directory_add_slash_var
+        ).pack(side="left", padx=12)
+        ttk.Label(
+            dir_options,
+            text="Extensions example: php,html,txt. Each extension is added to each word; the request cap applies after expansion.",
+            foreground=self.theme_fg,
+        ).pack(anchor="w", pady=(2, 0))
+
         ttk.Label(subdomain_tab, text="Base domain (derived from Target Configuration):", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
         ttk.Label(subdomain_tab, textvariable=self.subdomain_target_var, font=("Consolas", 11)).pack(anchor="w", pady=(0, 12))
         subdomain_row = ttk.Frame(subdomain_tab)
@@ -2560,8 +2941,8 @@ class ReconWeaveApp:
             foreground=self.theme_fg,
         ).pack(anchor="w", pady=(12, 0))
 
-        ttk.Label(vhost_tab, text="Virtual-host domain (derived from Target Configuration):", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
-        ttk.Label(vhost_tab, textvariable=self.subdomain_target_var, font=("Consolas", 11)).pack(anchor="w", pady=(0, 12))
+        ttk.Label(vhost_tab, text="VHost domain/suffix (derived from a DNS target; enter explicitly for an IP target):", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(vhost_tab, textvariable=self.vhost_domain_var, font=("Consolas", 11)).pack(anchor="w", pady=(0, 12))
         vhost_row = ttk.Frame(vhost_tab)
         vhost_row.pack(fill="x", anchor="w")
         ttk.Label(vhost_row, text="Hostname wordlist:").pack(side="left")
@@ -2574,6 +2955,45 @@ class ReconWeaveApp:
             vhost_row, text="▶ Start VHost Brute", command=self.start_vhost_brute
         )
         self.brute_start_vhost_btn.pack(side="left", padx=6)
+        vhost_options = ttk.LabelFrame(vhost_tab, text="VHost payload options", padding=8)
+        vhost_options.pack(fill="x", pady=(10, 0))
+        vhost_domain_row = ttk.Frame(vhost_options)
+        vhost_domain_row.pack(fill="x", pady=3)
+        ttk.Checkbutton(
+            vhost_domain_row, text="Append domain to each payload (--append-domain)",
+            variable=self.vhost_append_domain_var, command=self.update_vhost_preview,
+        ).pack(side="left")
+        ttk.Label(vhost_domain_row, text="Domain:").pack(side="left", padx=(14, 4))
+        ttk.Entry(vhost_domain_row, textvariable=self.vhost_domain_var, width=32).pack(side="left")
+        vhost_preview_row = ttk.Frame(vhost_options)
+        vhost_preview_row.pack(fill="x", pady=3)
+        ttk.Label(vhost_preview_row, text="Host pattern:").pack(side="left")
+        ttk.Label(
+            vhost_preview_row, textvariable=self.vhost_preview_var,
+            font=("Consolas", 10, "bold"), foreground=self.theme_accent,
+        ).pack(side="left", padx=6)
+        ttk.Label(
+            vhost_options,
+            text="Append ON: 'front' becomes '$payload$.target_thm_room.com' → front.target_thm_room.com. "
+                 "Append OFF: provide fully qualified hostnames in the wordlist.",
+            foreground=self.theme_fg, wraplength=900,
+        ).pack(anchor="w", pady=(2, 6))
+        vhost_filter_row = ttk.Frame(vhost_options)
+        vhost_filter_row.pack(fill="x", pady=3)
+        ttk.Label(vhost_filter_row, text="Exclude status:").pack(side="left")
+        ttk.Entry(vhost_filter_row, textvariable=self.vhost_exclude_status_var, width=20).pack(side="left", padx=5)
+        ttk.Label(vhost_filter_row, text="Exclude response length:").pack(side="left", padx=(12, 4))
+        ttk.Entry(vhost_filter_row, textvariable=self.vhost_exclude_length_var, width=20).pack(side="left", padx=5)
+        ttk.Checkbutton(
+            vhost_filter_row, text="Adjust length by hostname size",
+            variable=self.vhost_exclude_hostname_length_var,
+        ).pack(side="left", padx=8)
+        ttk.Label(
+            vhost_options,
+            text="Filters accept comma-separated values and ranges, e.g. 404,500-599 or 1200-1500. "
+                 "Length adjustment is useful when responses echo the tested hostname.",
+            foreground=self.theme_fg, wraplength=900,
+        ).pack(anchor="w", pady=(2, 0))
         ttk.Label(
             vhost_tab,
             text=("Sends requests to the configured target with a candidate HTTP Host header. "
@@ -2586,10 +3006,6 @@ class ReconWeaveApp:
         controls.pack(fill="x", padx=8, pady=4)
         row1 = ttk.Frame(controls)
         row1.pack(fill="x")
-        ttk.Label(row1, text="Directory wordlist:").pack(side="left")
-        self.wordlist_combo = ttk.Combobox(row1, textvariable=self.brute_wordlist_var, width=30, values=["builtin:common"], state="readonly")
-        self.wordlist_combo.pack(side="left", padx=6)
-        ttk.Button(row1, text="⟳ Refresh wordlists", command=self.refresh_wordlist_ui).pack(side="left")
         ttk.Checkbutton(row1, text="Log all responses", variable=self.brute_log_all_var).pack(side="left", padx=12)
 
         row2 = ttk.Frame(controls)
@@ -2614,6 +3030,9 @@ class ReconWeaveApp:
         progress_frame.pack(fill="x", pady=4)
         ttk.Label(progress_frame, text="Progress:").pack(side="left")
         ttk.Label(progress_frame, textvariable=self.brute_progress_var).pack(side="left", padx=10)
+        ttk.Label(progress_frame, textvariable=self.brute_loading_var).pack(side="left", padx=12)
+        self.brute_load_bar = ttk.Progressbar(progress_frame, orient="horizontal", mode="indeterminate", length=130)
+        self.brute_load_bar.pack(side="right", padx=8)
         self.brute_progress_bar = ttk.Progressbar(controls, orient="horizontal", mode="determinate", style="Brute.Horizontal.TProgressbar")
         self.brute_progress_bar.pack(fill="x", pady=4)
         self.brute_stop_btn = ttk.Button(progress_frame, text="■ Stop", command=self.stop_brute, state="disabled")
@@ -3011,32 +3430,46 @@ class ReconWeaveApp:
         if self.bruter.running:
             messagebox.showinfo(APP_NAME, "Brute engine already running.")
             return
-        target_domain = self.subdomain_target_var.get().strip()
+        target_domain = self.vhost_domain_var.get().strip()
         if not target_domain or target_domain == "Requires a valid DNS hostname":
             messagebox.showerror(
                 APP_NAME,
-                "VHost discovery needs a DNS domain. Set a domain target in Crawl → Target Configuration."
+                "VHost discovery needs a DNS domain. For an IP target, enter the authorised VHost domain in the Domain field."
             )
             return
         try:
             opts = self._brute_opts()
-            validated_base = self.bruter._normalize_subdomain_base(target_domain, opts["target_origin"])
-            if not validated_base:
-                messagebox.showerror(APP_NAME, "The VHost domain is outside the configured target scope or is invalid. Check the log.")
-                return
-            words = self.bruter.load_subdomain_wordlist(self.vhost_wordlist_var.get())
-            word_count = len(self.bruter._prepare_words(
-                words, "vhost", max(1, min(100000, int(opts.get("max_per_dir", 500))))
+            domain = self.bruter._validate_vhost_domain(target_domain, opts["target_origin"])
+            opts["vhost_domain"] = domain
+            opts["vhost_append_domain"] = bool(self.vhost_append_domain_var.get())
+            opts["vhost_exclude_status_ranges"] = parse_integer_ranges(
+                self.vhost_exclude_status_var.get(), minimum=100, maximum=599
+            )
+            opts["vhost_exclude_length_ranges"] = parse_integer_ranges(
+                self.vhost_exclude_length_var.get(), minimum=0, maximum=20_000_000
+            )
+            opts["vhost_exclude_hostname_length"] = bool(self.vhost_exclude_hostname_length_var.get())
+            words = self.bruter.load_vhost_wordlist(self.vhost_wordlist_var.get())
+            word_count = len(self.bruter._prepare_vhost_words(
+                words, opts, max(1, min(100000, int(opts.get("max_per_dir", 500))))
             ))
-            domain = urlsplit(validated_base).hostname
         except (ValueError, OSError) as exc:
             messagebox.showerror(APP_NAME, f"Invalid VHost configuration: {exc}")
             return
         if word_count == 0:
-            messagebox.showerror(APP_NAME, "The selected wordlist has no valid hostname labels.")
+            messagebox.showerror(
+                APP_NAME,
+                "The selected wordlist has no valid entries for this VHost mode. "
+                "With append enabled use hostname labels; with append disabled use full in-scope hostnames."
+            )
             return
+        host_pattern = f"$payload$.{domain}" if opts["vhost_append_domain"] else "fully qualified hostnames from wordlist"
         confirmation = (
-            f"This will send up to {word_count} requests to the configured target using candidate Host headers under {domain}.\n\n"
+            f"This will send up to {word_count} requests to the configured target using candidate Host headers.\n"
+            f"Host pattern: {host_pattern}\n"
+            f"Append domain: {'enabled' if opts['vhost_append_domain'] else 'disabled'}\n"
+            f"Excluded status: {self.vhost_exclude_status_var.get().strip() or 'none'}\n"
+            f"Excluded length: {self.vhost_exclude_length_var.get().strip() or 'none'}\n\n"
             "The network destination remains the configured target. For HTTPS, SNI remains the configured target hostname.\n\n"
             "Continue only when written authorization explicitly includes virtual-host discovery."
         )
@@ -3141,46 +3574,80 @@ class ReconWeaveApp:
 
     def build_wordlists_tab(self):
         tab = self.tab_wordlists
+        container = ttk.Frame(tab, padding=16)
+        container.pack(fill="both", expand=True)
+        ttk.Label(container, text="Wordlist Library", font=("Segoe UI", 18, "bold"), foreground=self.theme_accent).pack(anchor="w")
+        ttk.Label(
+            container,
+            text="Keep path, DNS-label, and virtual-host dictionaries separate. Import registers a file path; its contents are read in the background when tested or used. Large files stream line-by-line with bounded reads and candidate limits.",
+            wraplength=1100,
+        ).pack(anchor="w", pady=(3, 12))
 
-        # Directory brute wordlists
-        frm = ttk.LabelFrame(tab, text="Directory Brute Wordlists", padding=10)
-        frm.pack(fill="x", padx=10, pady=5)
-        form = ttk.Frame(frm)
-        form.pack(fill="x")
-        ttk.Label(form, text="Name").grid(row=0, column=0, sticky="w")
-        ttk.Entry(form, textvariable=self.wl_name_var, width=25).grid(row=0, column=1, padx=6)
-        ttk.Label(form, text="Path").grid(row=0, column=2, sticky="w", padx=(15, 0))
-        ttk.Entry(form, textvariable=self.wl_path_var, width=60).grid(row=0, column=3, padx=6)
-        btns = ttk.Frame(frm)
-        btns.pack(fill="x", pady=8)
-        ttk.Button(btns, text="➕ Add", command=self.add_wordlist).pack(side="left")
-        ttk.Button(btns, text="📁 Browse", command=self.browse_wordlist).pack(side="left", padx=6)
-        ttk.Button(btns, text="✕ Remove", command=self.remove_wordlist).pack(side="left")
-        ttk.Button(btns, text="💾 Save", command=self.save_wordlists_ui).pack(side="left", padx=6)
-        ttk.Button(btns, text="✓ Test selected combo", command=self.test_wordlist).pack(side="left")
-        self.wordlist_box = tk.Listbox(tab, height=8, font=("Consolas", 10))
-        self.wordlist_box.pack(fill="both", expand=True, padx=10, pady=5)
+        cards = ttk.Frame(container)
+        cards.pack(fill="both", expand=True)
+        for column in range(3):
+            cards.columnconfigure(column, weight=1, uniform="wordlist_cards")
+        cards.rowconfigure(0, weight=1)
 
-        # Subdomain brute wordlists
-        sub_frm = ttk.LabelFrame(tab, text="DNS Subdomain / VHost Wordlists", padding=10)
-        sub_frm.pack(fill="x", padx=10, pady=5)
-        sub_form = ttk.Frame(sub_frm)
-        sub_form.pack(fill="x")
-        ttk.Label(sub_form, text="Name").grid(row=0, column=0, sticky="w")
-        ttk.Entry(sub_form, textvariable=self.sub_wl_name_var, width=25).grid(row=0, column=1, padx=6)
-        ttk.Label(sub_form, text="Path").grid(row=0, column=2, sticky="w", padx=(15, 0))
-        ttk.Entry(sub_form, textvariable=self.sub_wl_path_var, width=60).grid(row=0, column=3, padx=6)
-        sub_btns = ttk.Frame(sub_frm)
-        sub_btns.pack(fill="x", pady=8)
-        ttk.Button(sub_btns, text="➕ Add", command=self.add_subdomain_wordlist).pack(side="left")
-        ttk.Button(sub_btns, text="📁 Browse", command=self.browse_subdomain_wordlist).pack(side="left", padx=6)
-        ttk.Button(sub_btns, text="✕ Remove", command=self.remove_subdomain_wordlist).pack(side="left")
-        ttk.Button(sub_btns, text="💾 Save", command=self.save_wordlists_ui).pack(side="left", padx=6)
-        ttk.Button(sub_btns, text="✓ Test selected combo", command=self.test_subdomain_wordlist).pack(side="left")
-        self.subdomain_wordlist_box = tk.Listbox(tab, height=8, font=("Consolas", 10))
-        self.subdomain_wordlist_box.pack(fill="both", expand=True, padx=10, pady=5)
+        def build_card(column, title, description, mode, name_var, path_var, box_attr,
+                       add_command, remove_command, browse_command, test_command):
+            card = ttk.LabelFrame(cards, text=title, padding=12)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 5, 5 if column < 2 else 0))
+            card.columnconfigure(0, weight=1)
+            ttk.Label(card, text=description, wraplength=300).grid(row=0, column=0, sticky="w", pady=(0, 12))
+            ttk.Label(card, text="Wordlist name").grid(row=1, column=0, sticky="w")
+            ttk.Entry(card, textvariable=name_var).grid(row=2, column=0, sticky="ew", pady=(3, 8))
+            ttk.Label(card, text="File path").grid(row=3, column=0, sticky="w")
+            ttk.Entry(card, textvariable=path_var).grid(row=4, column=0, sticky="ew", pady=(3, 5))
+            file_buttons = ttk.Frame(card)
+            file_buttons.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+            ttk.Button(file_buttons, text="Browse…", command=browse_command).pack(side="left")
+            ttk.Button(file_buttons, text="Import file…", command=lambda m=mode: self.import_wordlist_file(m)).pack(side="left", padx=5)
 
-        ttk.Label(tab, text="DNS Subdomain and VHost modes share these hostname wordlists. Lines starting with # are ignored.").pack(anchor="w", padx=10)
+            actions = ttk.Frame(card)
+            actions.grid(row=6, column=0, sticky="ew", pady=(0, 8))
+            ttk.Button(actions, text="Add", command=add_command).pack(side="left")
+            ttk.Button(actions, text="Remove", command=remove_command).pack(side="left", padx=5)
+            ttk.Button(actions, text="Test", command=test_command).pack(side="right")
+
+            list_frame = ttk.LabelFrame(card, text="Registered lists", padding=6)
+            list_frame.grid(row=7, column=0, sticky="nsew")
+            card.rowconfigure(7, weight=1)
+            listbox = tk.Listbox(list_frame, height=10, activestyle="dotbox", font=("Consolas", 9), relief="flat", borderwidth=0)
+            scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=listbox.yview)
+            listbox.configure(yscrollcommand=scrollbar.set)
+            listbox.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+            setattr(self, box_attr, listbox)
+
+        build_card(
+            0, "Directory / File Paths", "Entries such as admin, api/v1, backup.zip and robots.txt.",
+            "directory", self.wl_name_var, self.wl_path_var, "wordlist_box",
+            self.add_wordlist, self.remove_wordlist, self.browse_wordlist, self.test_wordlist,
+        )
+        build_card(
+            1, "DNS Subdomains", "Single DNS labels such as www, api, staging and mail.",
+            "subdomain", self.sub_wl_name_var, self.sub_wl_path_var, "subdomain_wordlist_box",
+            self.add_subdomain_wordlist, self.remove_subdomain_wordlist,
+            self.browse_subdomain_wordlist, self.test_subdomain_wordlist,
+        )
+        build_card(
+            2, "Virtual Hosts", "Host labels such as admin, portal or api.dev. Append-domain is configured in Brute Session.",
+            "vhost", self.vhost_wl_name_var, self.vhost_wl_path_var, "vhost_wordlist_box",
+            self.add_vhost_wordlist, self.remove_vhost_wordlist,
+            self.browse_vhost_wordlist, self.test_vhost_wordlist,
+        )
+
+        footer = ttk.LabelFrame(container, text="Wordlist loading", padding=10)
+        footer.pack(fill="x", pady=(12, 0))
+        self.wordlist_test_progress = ttk.Progressbar(
+            footer, orient="horizontal", mode="indeterminate", style="Wordlist.Horizontal.TProgressbar"
+        )
+        self.wordlist_test_progress.pack(side="right", padx=(10, 0), fill="x", expand=False)
+        ttk.Label(
+            footer, textvariable=self.wordlist_loading_status_var,
+            anchor="w", padding=(4, 5),
+        ).pack(side="left", fill="x", expand=True)
         self.refresh_wordlist_ui()
 
     def build_diagram_tab(self):
@@ -3676,7 +4143,47 @@ class ReconWeaveApp:
                     self.crawl_stop_btn.config(state="disabled")
                     self.status_var.set("Crawl stopped." if payload else "Crawl finished.")
                 elif kind == "brute_result":
-                    self.refresh_brute_results()
+                    if self._brute_refresh_job is None:
+                        self._brute_refresh_job = self.root.after(350, self._flush_brute_results_refresh)
+                elif kind == "wordlist_loading":
+                    mode_labels = {"directory": "Directory", "subdomain": "DNS subdomain", "vhost": "VHost"}
+                    self.brute_loading_var.set(f"Loading {mode_labels.get(payload, payload)} wordlist…")
+                    self.wordlist_loading_status_var.set(f"Loading {mode_labels.get(payload, payload)} wordlist…")
+                    if hasattr(self, "brute_load_bar"):
+                        self.brute_load_bar.start(12)
+                elif kind == "wordlist_load_progress":
+                    mode, scanned = payload
+                    mode_label = {"directory": "Directory", "subdomain": "DNS subdomain", "vhost": "VHost"}.get(mode, mode)
+                    message = f"Reading {mode_label} wordlist: {scanned:,} lines checked…"
+                    self.brute_loading_var.set(message)
+                    if self.wordlist_test_active:
+                        self.wordlist_loading_status_var.set(message)
+                elif kind == "wordlist_load_complete":
+                    mode, scanned = payload
+                    mode_label = {"directory": "Directory", "subdomain": "DNS subdomain", "vhost": "VHost"}.get(mode, mode)
+                    self.brute_loading_var.set(f"Read {scanned:,} {mode_label} wordlist lines")
+                elif kind == "wordlist_loaded":
+                    mode, count = payload
+                    self.brute_loading_var.set(f"Prepared {count:,} candidates")
+                    self.wordlist_loading_status_var.set(f"Prepared {count:,} candidate(s) for {mode} brute.")
+                    if hasattr(self, "brute_load_bar"):
+                        self.brute_load_bar.stop()
+                elif kind == "wordlist_test_done":
+                    mode, ref, total, valid, error = payload
+                    self.wordlist_test_active = False
+                    if hasattr(self, "wordlist_test_progress"):
+                        self.wordlist_test_progress.stop()
+                    if error:
+                        self.wordlist_loading_status_var.set(f"Wordlist test failed: {error}")
+                        messagebox.showerror(APP_NAME, f"Wordlist test failed: {error}")
+                    else:
+                        self.wordlist_loading_status_var.set(
+                            f"{mode.title()} wordlist checked: {total:,} entries, {valid:,} valid."
+                        )
+                        messagebox.showinfo(
+                            APP_NAME,
+                            f"Wordlist checked in the background.\nEntries: {total:,}\nValid entries: {valid:,}",
+                        )
                 elif kind == "brute_progress":
                     sent, total = payload
                     self.brute_progress_var.set(f"{sent} / {total} requests sent")
@@ -3684,7 +4191,16 @@ class ReconWeaveApp:
                         self.brute_progress_bar['value'] = min(100.0, (sent / total) * 100)
                 elif kind == "brute_done":
                     self.set_brute_running_ui(False)
+                    if hasattr(self, "brute_load_bar"):
+                        self.brute_load_bar.stop()
+                    if self._brute_refresh_job is not None:
+                        try:
+                            self.root.after_cancel(self._brute_refresh_job)
+                        except tk.TclError:
+                            pass
+                        self._brute_refresh_job = None
                     self.refresh_brute_results()
+                    self.brute_loading_var.set("Wordlist idle")
                     self.refresh_diagram()
                     self.status_var.set("Brute stopped." if payload else "Brute finished.")
                 elif kind == "osint_progress":
@@ -3877,6 +4393,10 @@ class ReconWeaveApp:
         self.results_tree.tag_configure("endpoint", foreground="#f0883e", font=("Consolas", 10, "bold"))
         self.results_filter_status_var.set(f"Showing {visible_items:,} / {total_items:,} matching items")
 
+    def _flush_brute_results_refresh(self):
+        self._brute_refresh_job = None
+        self.refresh_brute_results()
+
     def refresh_brute_results(self):
         if not hasattr(self, "brute_tree"):
             return
@@ -3885,9 +4405,10 @@ class ReconWeaveApp:
         mode_filter = self.brute_mode_filter_var.get()
         status_filter = self.brute_status_filter_var.get()
         mode_labels = {"directory": "Directory", "subdomain": "DNS Subdomain", "vhost": "VHost"}
-        visible = 0
+        matched = 0
+        shown = 0
 
-        for result in reversed(list(self.bruter.results)):
+        for result in reversed(self.bruter.results):
             mode = result.get("mode", "directory")
             label = mode_labels.get(mode, mode.title())
             status = int(result.get("status", 0) or 0)
@@ -3910,17 +4431,21 @@ class ReconWeaveApp:
             )).casefold()
             if query and query not in row_text:
                 continue
-            visible += 1
+            matched += 1
+            if shown >= MAX_BRUTE_RESULT_ROWS:
+                continue
             tag = "error" if status == 0 else "redirect" if 300 <= status < 400 else "interesting" if note.startswith("interesting") else ""
             self.brute_tree.insert("", "end", values=(
                 result.get("time", ""), label, result.get("base", ""), candidate,
                 status, result.get("length", ""), result.get("note", ""),
             ), tags=(tag,) if tag else ())
+            shown += 1
 
         self.brute_tree.tag_configure("interesting", foreground="#3fb950")
         self.brute_tree.tag_configure("redirect", foreground="#d29922")
         self.brute_tree.tag_configure("error", foreground="#f85149")
-        self.brute_filter_status_var.set(f"Showing {visible:,} / {len(self.bruter.results):,}")
+        suffix = f" · displaying newest {shown:,}" if matched > shown else ""
+        self.brute_filter_status_var.set(f"Showing {shown:,} / {matched:,} matches ({len(self.bruter.results):,} total){suffix}")
 
     def set_brute_running_ui(self, running):
         state = "disabled" if running else "normal"
@@ -4165,7 +4690,10 @@ class ReconWeaveApp:
             messagebox.showinfo(APP_NAME, "No bases selected.")
             return
 
-        try: opts = self._brute_opts()
+        try:
+            opts = self._brute_opts()
+            opts["directory_extensions"] = parse_extensions(self.directory_extensions_var.get())
+            opts["directory_add_slash"] = bool(self.directory_add_slash_var.get())
         except ValueError as e:
             messagebox.showerror(APP_NAME, str(e))
             return
@@ -4217,9 +4745,14 @@ class ReconWeaveApp:
             current = self.subdomain_wordlist_var.get().strip()
             if not current or current not in sub_values: self.subdomain_wordlist_var.set("builtin:subdomains")
         if hasattr(self, "vhost_wordlist_combo"):
-            self.vhost_wordlist_combo["values"] = sub_values
+            vhost_values = ["builtin:subdomains"] + sorted(self.vhost_wordlists.keys())
+            self.vhost_wordlist_combo["values"] = vhost_values
             current = self.vhost_wordlist_var.get().strip()
-            if not current or current not in sub_values: self.vhost_wordlist_var.set("builtin:subdomains")
+            if not current or current not in vhost_values: self.vhost_wordlist_var.set("builtin:subdomains")
+        if hasattr(self, "vhost_wordlist_box"):
+            self.vhost_wordlist_box.delete(0, "end")
+            for name, path in sorted(self.vhost_wordlists.items()):
+                self.vhost_wordlist_box.insert("end", f"{name} -> {path}")
 
     def add_wordlist(self):
         name = self.wl_name_var.get().strip()
@@ -4281,24 +4814,97 @@ class ReconWeaveApp:
         path = filedialog.askopenfilename(title="Choose subdomain wordlist file")
         if path: self.sub_wl_path_var.set(path)
 
+    def add_vhost_wordlist(self):
+        name = self.vhost_wl_name_var.get().strip()
+        path = self.vhost_wl_path_var.get().strip()
+        if not name or not path:
+            messagebox.showerror(APP_NAME, "VHost wordlist name and path are required.")
+            return
+        self.vhost_wordlists[name] = path
+        self.save_config()
+        self.refresh_wordlist_ui()
+        self.vhost_wl_name_var.set("")
+        self.vhost_wl_path_var.set("")
+        self.status_var.set(f"VHost wordlist '{name}' saved.")
+
+    def remove_vhost_wordlist(self):
+        sel = self.vhost_wordlist_box.curselection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a VHost wordlist entry to remove.")
+            return
+        name = self.vhost_wordlist_box.get(sel[0]).split(" -> ")[0].strip()
+        if name in self.vhost_wordlists:
+            del self.vhost_wordlists[name]
+            self.save_config()
+            self.refresh_wordlist_ui()
+            self.status_var.set(f"VHost wordlist '{name}' removed.")
+
+    def browse_vhost_wordlist(self):
+        path = filedialog.askopenfilename(title="Choose VHost wordlist file")
+        if path:
+            self.vhost_wl_path_var.set(path)
+
+    def import_wordlist_file(self, mode):
+        path = filedialog.askopenfilename(
+            title=f"Import {mode.title()} wordlist",
+            filetypes=[("Wordlist files", "*.txt *.list *.lst"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        registries = {
+            "directory": self.wordlists,
+            "subdomain": self.subdomain_wordlists,
+            "vhost": self.vhost_wordlists,
+        }
+        registry = registries[mode]
+        base_name = Path(path).stem or f"{mode}_wordlist"
+        name = base_name
+        suffix = 2
+        while name in registry:
+            name = f"{base_name}_{suffix}"
+            suffix += 1
+        registry[name] = str(Path(path).expanduser())
+        self.save_config()
+        self.refresh_wordlist_ui()
+        self.status_var.set(f"Imported {mode} wordlist '{name}'.")
+
     def save_wordlists_ui(self):
         self.save_config()
         self.refresh_wordlist_ui()
         self.status_var.set("Wordlists saved.")
 
-    def test_wordlist(self):
+    def _test_wordlist_async(self, mode):
+        if self.wordlist_test_active:
+            return
+        refs = {
+            "directory": self.brute_wordlist_var.get(),
+            "subdomain": self.subdomain_wordlist_var.get(),
+            "vhost": self.vhost_wordlist_var.get(),
+        }
+        ref = refs[mode]
+        self.wordlist_test_active = True
+        self.wordlist_loading_status_var.set(f"Checking {mode} wordlist in the background…")
+        if hasattr(self, "wordlist_test_progress"):
+            self.wordlist_test_progress.start(12)
+        threading.Thread(
+            target=self._wordlist_test_worker, args=(mode, ref), daemon=True
+        ).start()
+
+    def _wordlist_test_worker(self, mode, ref):
         try:
-            words = self.bruter.load_wordlist(self.brute_wordlist_var.get())
-            messagebox.showinfo(APP_NAME, f"Wordlist loaded successfully.\nWords: {len(words)}")
-        except Exception as e:
-            messagebox.showerror(APP_NAME, f"Wordlist load failed: {e}")
+            total, valid = self.bruter.count_wordlist_entries(ref, mode)
+            self.ui_queue.put(("wordlist_test_done", (mode, ref, total, valid, None)))
+        except Exception as exc:
+            self.ui_queue.put(("wordlist_test_done", (mode, ref, 0, 0, str(exc))))
+
+    def test_wordlist(self):
+        self._test_wordlist_async("directory")
 
     def test_subdomain_wordlist(self):
-        try:
-            words = self.bruter.load_subdomain_wordlist(self.subdomain_wordlist_var.get())
-            messagebox.showinfo(APP_NAME, f"Subdomain wordlist loaded successfully.\nWords: {len(words)}")
-        except Exception as e:
-            messagebox.showerror(APP_NAME, f"Subdomain wordlist load failed: {e}")
+        self._test_wordlist_async("subdomain")
+
+    def test_vhost_wordlist(self):
+        self._test_wordlist_async("vhost")
 
     def export_urls_txt(self):
         if self.crawler.running:

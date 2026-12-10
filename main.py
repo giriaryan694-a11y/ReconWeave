@@ -48,6 +48,8 @@ CREDIT = "made by Aryan Giri | giriaryan694-a11y"
 CONFIG_FILE = Path.home() / ".reconweave_config.json"
 
 STATUS_DEFAULT = "200,301,302,303,307,308,401,403,500"
+MAX_SAVED_CONTENT_PER_PAGE = 50_000
+MAX_SAVED_CONTENT_TOTAL = 5_000_000
 
 BUILTIN_WORDLIST = [
     "admin", "administrator", "login", "signin", "signup", "register", "logout",
@@ -203,7 +205,8 @@ SECRETS_PATTERNS = {
 }
 
 DIAGRAM_CATEGORIES = [
-    ("pages", "Pages"), ("directories", "Directories"), ("forms", "Forms"),
+    ("pages", "Pages"), ("saved_content", "Saved Content"),
+    ("directories", "Directories"), ("forms", "Forms"),
     ("inputs", "Inputs"), ("links", "Links"), ("js_files", "JavaScript"),
     ("api_endpoints", "API endpoints"), ("parameters", "Parameters"),
     ("redirects", "Redirects"), ("robots_paths", "robots.txt"),
@@ -217,8 +220,86 @@ def default_results():
         "pages": [], "links": [], "forms": [], "inputs": [], "js_files": [],
         "api_endpoints": [], "parameters": [], "redirects": [], "robots_paths": [],
         "sitemap_urls": [], "directories": [], "errors": [], "secrets": [],
-        "security_issues": [],
+        "security_issues": [], "saved_content": [],
     }
+
+
+def search_content_records(results, query=""):
+    """Search discovered URLs and their saved response text, case-insensitively."""
+    query = str(query or "").strip().casefold()
+    saved_items = results.get("saved_content", [])
+    saved_by_url = {str(item.get("url", "")): item for item in saved_items if item.get("url")}
+    candidates = {}
+    represented_urls = set()
+
+    for page in results.get("pages", []):
+        url = str(page.get("url") or page.get("final_url") or "")
+        if not url:
+            continue
+        final_url = str(page.get("final_url") or url)
+        saved = saved_by_url.get(url) or saved_by_url.get(final_url)
+        candidates[url] = {
+            "url": url, "aliases": [final_url],
+            "content": str(saved.get("content", "")) if saved else "",
+            "content_type": str(saved.get("content_type", "")) if saved else "",
+            "truncated": bool(saved.get("truncated", False)) if saved else False,
+            "status": page.get("status", ""),
+        }
+        represented_urls.update((url, final_url))
+
+    # Include discovered URLs even when they were not fetched as pages.
+    for key in ("links", "js_files", "api_endpoints", "sitemap_urls", "directories", "robots_paths", "forms", "parameters", "errors"):
+        for item in results.get(key, []):
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or item.get("action") or "")
+            if not url:
+                continue
+            saved = saved_by_url.get(url)
+            candidates.setdefault(url, {
+                "url": url, "aliases": [],
+                "content": str(saved.get("content", "")) if saved else "",
+                "content_type": str(saved.get("content_type", "")) if saved else "",
+                "truncated": bool(saved.get("truncated", False)) if saved else False,
+                "status": "",
+            })
+            represented_urls.add(url)
+
+    for redirect in results.get("redirects", []):
+        for url in (str(redirect.get("from", "")), str(redirect.get("to", ""))):
+            if url:
+                candidates.setdefault(url, {
+                    "url": url, "aliases": [], "content": "",
+                    "content_type": "", "truncated": False, "status": "",
+                })
+                represented_urls.add(url)
+
+    # Retain saved response URLs that are not already represented by a page row.
+    for saved in saved_items:
+        url = str(saved.get("url", ""))
+        if url and url not in represented_urls:
+            candidates.setdefault(url, {
+                "url": url, "aliases": [], "content": str(saved.get("content", "")),
+                "content_type": str(saved.get("content_type", "")),
+                "truncated": bool(saved.get("truncated", False)), "status": "",
+            })
+
+    matches = []
+    for record in candidates.values():
+        searchable_urls = [record["url"], *record.get("aliases", [])]
+        url_hit = bool(query) and any(query in value.casefold() for value in searchable_urls)
+        content_hit = bool(query) and query in record["content"].casefold()
+        if not query or url_hit or content_hit:
+            if not query:
+                match_label = "All URLs"
+            elif url_hit and content_hit:
+                match_label = "URL + Content"
+            elif url_hit:
+                match_label = "URL"
+            else:
+                match_label = "Content"
+            matches.append({**record, "match": match_label})
+    return matches
 
 
 def analyze_headers(headers, url=None):
@@ -473,7 +554,7 @@ class TrackingRedirectHandler(HTTPRedirectHandler):
 
 
 def http_request(url, user_agent, timeout=8, verify=True, max_bytes=2000000,
-                 follow_redirects=True, proxy_url=None, redirect_allowed=None):
+                 follow_redirects=True, proxy_url=None, redirect_allowed=None, extra_headers=None):
     """Perform a bounded HTTP GET and return a stable result shape for every outcome."""
     redirect_handler = TrackingRedirectHandler(follow_redirects, redirect_allowed)
     try:
@@ -492,6 +573,13 @@ def http_request(url, user_agent, timeout=8, verify=True, max_bytes=2000000,
         if "\r" in safe_user_agent or "\n" in safe_user_agent:
             raise ValueError("User-Agent cannot contain newline characters.")
         safe_user_agent = safe_user_agent[:512]
+        safe_extra_headers = {}
+        for header_name, header_value in (extra_headers or {}).items():
+            name = str(header_name).strip()
+            value = str(header_value)
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", name) or "\r" in value or "\n" in value:
+                raise ValueError("Additional HTTP headers must have valid names and single-line values.")
+            safe_extra_headers[name] = value[:1024]
         proxy_url = str(proxy_url or "").strip() or None
         if proxy_url:
             proxy_parts = urlsplit(proxy_url)
@@ -515,6 +603,7 @@ def http_request(url, user_agent, timeout=8, verify=True, max_bytes=2000000,
             "Connection": "close",
             "Upgrade-Insecure-Requests": "1",
         }
+        headers.update(safe_extra_headers)
         req = Request(str(url), headers=headers)
         context = None if verify else ssl._create_unverified_context()
         handlers = []
@@ -657,7 +746,9 @@ class Crawler:
 
     def reset(self):
         self.results = default_results()
-        self._seen = {k: set() for k in ["pages", "links", "forms", "inputs", "js", "api", "params", "redirects", "robots", "sitemap", "dirs", "secrets", "sec_issues"]}
+        self._seen = {k: set() for k in ["pages", "links", "forms", "inputs", "js", "api", "params", "redirects", "robots", "sitemap", "dirs", "secrets", "sec_issues", "saved_content"]}
+        self.saved_content_chars = 0
+        self._content_limit_logged = False
         self.bfs_queue = deque()
         self.pending = set()
         self._attempted = set()
@@ -770,6 +861,29 @@ class Crawler:
             return
         if self.in_scope(url):
             self.add_directories_from_path(path, source, origin=origin)
+
+    def add_saved_content(self, url, content, content_type=""):
+        """Retain a bounded text response for later searching and export."""
+        url = self.clean_url(url) or str(url)
+        if not content or url in self._seen["saved_content"]:
+            return
+        remaining = MAX_SAVED_CONTENT_TOTAL - self.saved_content_chars
+        allowed = min(len(content), MAX_SAVED_CONTENT_PER_PAGE, remaining)
+        if allowed <= 0:
+            if not self._content_limit_logged:
+                self.log("Saved-content limit reached; remaining response text was not stored.")
+                self._content_limit_logged = True
+            return
+        stored = content[:allowed]
+        self._seen["saved_content"].add(url)
+        self.results["saved_content"].append({
+            "url": url, "content": stored, "content_type": str(content_type or ""),
+            "saved_chars": len(stored), "truncated": allowed < len(content),
+        })
+        self.saved_content_chars += len(stored)
+        if allowed < len(content) and not self._content_limit_logged:
+            self.log("Saved-content storage is capped at 50,000 characters per URL and 5 million characters per crawl.")
+            self._content_limit_logged = True
 
     def add_page(self, url, status, final_url, depth, length, headers):
         if url in self._seen["pages"]: return
@@ -1121,6 +1235,8 @@ class Crawler:
                                  document_path.endswith((".js", ".html", ".htm", ".php", ".aspx", ".jsp", ".txt", ".xml")))
                 if should_decode:
                     text = decode_bytes(body, ctype)
+                if self.opts.get("save_content", False) and text:
+                    self.add_saved_content(document_url, text, res.get("content_type", ""))
                 self.scan_secrets(document_url, text)
                 looks_like_html = "html" in ctype or document_path.endswith((".html", ".htm", ".php", ".aspx", ".jsp"))
                 if looks_like_html:
@@ -1192,7 +1308,7 @@ class BruteEngine:
         word = str(raw or "").strip()
         if not word or word.startswith("#") or "://" in word:
             return None
-        if mode == "subdomain":
+        if mode in ("subdomain", "vhost"):
             if word.startswith(".") or word.endswith("."):
                 return None
             labels = word.split(".")
@@ -1322,7 +1438,7 @@ class BruteEngine:
 
     def _controller(self, bases, wordlist_ref, opts, mode="directory"):
         try:
-            words = (self.load_subdomain_wordlist(wordlist_ref) if mode == "subdomain"
+            words = (self.load_subdomain_wordlist(wordlist_ref) if mode in ("subdomain", "vhost")
                      else self.load_wordlist(wordlist_ref))
             if not words:
                 self.log("No usable wordlist entries were found.")
@@ -1342,8 +1458,17 @@ class BruteEngine:
             normalized = []
             seen = set()
             for base in bases:
-                nb = (self._normalize_subdomain_base(base, target_origin) if mode == "subdomain"
-                      else self._normalize_directory_base(base, target_origin, opts))
+                if mode == "subdomain":
+                    nb = self._normalize_subdomain_base(base, target_origin)
+                elif mode == "vhost":
+                    domain_url = self._normalize_subdomain_base(base, target_origin)
+                    if domain_url:
+                        opts["vhost_domain"] = urlsplit(domain_url).hostname
+                        nb = origin_from_url(target_origin)
+                    else:
+                        nb = None
+                else:
+                    nb = self._normalize_directory_base(base, target_origin, opts)
                 if nb and nb not in seen:
                     seen.add(nb)
                     normalized.append(nb)
@@ -1352,8 +1477,8 @@ class BruteEngine:
                 return
 
             self.total_requests = len(normalized) * len(prepared_words)
-            self.log(f"Brute starting: {len(normalized)} base(s), {len(prepared_words)} unique words, "
-                     f"mode={opts.get('mode', 'sequential')}, total={self.total_requests}")
+            self.log(f"Brute starting: scan={mode}, {len(normalized)} base(s), {len(prepared_words)} unique words, "
+                     f"request_mode={opts.get('mode', 'sequential')}, total={self.total_requests}")
             for base in normalized:
                 if self.stop_event.is_set():
                     break
@@ -1381,6 +1506,8 @@ class BruteEngine:
         if self.stop_event.is_set():
             return
 
+        extra_headers = None
+        candidate = ""
         if mode == "subdomain":
             base_parts = urlsplit(base)
             candidate_host = f"{word}.{base_parts.hostname}"
@@ -1389,6 +1516,22 @@ class BruteEngine:
             if port is not None:
                 authority += f":{port}"
             url = urlunsplit((base_parts.scheme, authority, "/", "", ""))
+            candidate = url
+        elif mode == "vhost":
+            try:
+                candidate = normalize_hostname(f"{word}.{opts.get('vhost_domain', '')}".strip("."))
+            except ValueError:
+                self.log(f"Skipped invalid VHost candidate: {word!r}")
+                return
+            if not opts.get("vhost_domain"):
+                self.log("VHost probe skipped because no validated domain suffix is configured.")
+                return
+            url = base
+            host_header = candidate
+            target_port = urlsplit(base).port
+            if target_port is not None:
+                host_header = f"{candidate}:{target_port}"
+            extra_headers = {"Host": host_header}
         else:
             url = urljoin(base, word)
             # A malformed word must not turn a path check into a cross-origin request.
@@ -1399,6 +1542,7 @@ class BruteEngine:
             ):
                 self.log(f"Skipped word that changed origin: {word!r}")
                 return
+            candidate = url
 
         with self._counter_lock:
             self.sent_requests += 1
@@ -1406,7 +1550,7 @@ class BruteEngine:
             total = self.total_requests
         self.app.ui_queue.put(("brute_progress", (sent, total)))
         res = http_request(url, ua, timeout=timeout, verify=verify, max_bytes=4096,
-                           follow_redirects=False, proxy_url=proxy_url)
+                           follow_redirects=False, proxy_url=proxy_url, extra_headers=extra_headers)
         status = res.get("status", 0)
         length = res.get("length", 0)
         location = res.get("location", "")
@@ -1417,6 +1561,8 @@ class BruteEngine:
                 "time": datetime.now().strftime("%H:%M:%S"),
                 "base": base,
                 "url": url,
+                "candidate": candidate,
+                "mode": mode,
                 "status": status,
                 "length": length,
                 "note": note + extra,
@@ -1486,6 +1632,36 @@ class OSINTEngine:
     def _get_root_domain(self, host):
         return registrable_root_domain(host)
 
+    def _canonicalize_result_url(self, raw_url):
+        """Normalize passive OSINT URLs so equivalent results are shown once."""
+        try:
+            parts = urlsplit(str(raw_url or "").strip())
+            scheme = parts.scheme.lower()
+            if scheme not in ("http", "https") or not parts.hostname:
+                return None
+            if parts.username is not None or parts.password is not None:
+                return None
+            hostname = normalize_hostname(parts.hostname)
+            port = parts.port
+            default_port = 80 if scheme == "http" else 443
+            host_text = f"[{hostname}]" if ":" in hostname else hostname
+            netloc = host_text + (f":{port}" if port is not None and port != default_port else "")
+            return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
+        except (TypeError, ValueError, UnicodeError):
+            return None
+
+    def _remember_url(self, found_urls, raw_url, source):
+        canonical = self._canonicalize_result_url(raw_url)
+        if not canonical:
+            return
+        existing = found_urls.get(canonical)
+        if not existing:
+            found_urls[canonical] = source
+        else:
+            sources = existing.split(", ")
+            if source not in sources:
+                found_urls[canonical] = f"{existing}, {source}"
+
     def _is_valid_osint_url(self, url, target_host, root_domain):
         try:
             p = urlsplit(url)
@@ -1541,7 +1717,7 @@ class OSINTEngine:
                         name = normalize_hostname(raw_name)
                     except ValueError:
                         continue
-                    found_urls.setdefault(f"https://{name}/", "crt.sh")
+                    self._remember_url(found_urls, f"https://{name}/", "crt.sh")
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             self.log(f"crt.sh response parse error: {exc}")
 
@@ -1556,8 +1732,12 @@ class OSINTEngine:
             is_ip_target = False
         if is_ip_target or looks_like_public_suffix(root_domain):
             patterns = [f"{target_host}/*"]
+        elif target_host == root_domain:
+            patterns = [f"{root_domain}/*", f"*.{root_domain}/*"]
         else:
-            patterns = [f"*.{root_domain}/*", f"{target_host}/*"]
+            # The wildcard already covers target_host. Query the apex separately
+            # instead of querying the same subdomain twice.
+            patterns = [f"*.{root_domain}/*", f"{root_domain}/*"]
         seen_queries = set()
         for pattern in patterns:
             if self.stop_event.is_set():
@@ -1588,7 +1768,7 @@ class OSINTEngine:
                     if self.stop_event.is_set():
                         break
                     if isinstance(row, list) and row and isinstance(row[0], str):
-                        found_urls.setdefault(row[0], "wayback")
+                        self._remember_url(found_urls, row[0], "wayback")
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 self.log(f"Wayback response parse error: {exc}")
 
@@ -1606,7 +1786,7 @@ class OSINTEngine:
                         break
                     url = r.get("href") or r.get("url")
                     if url:
-                        found_urls.setdefault(url, "ddg")
+                        self._remember_url(found_urls, url, "ddg")
                         count += 1
                 self.log(f"DDG: Found {count} raw URLs.")
         except Exception as e:
@@ -1677,9 +1857,8 @@ class ReconWeaveApp:
 
         self.target_var = tk.StringVar(value="http://127.0.0.1:8000")
         self.auth_var = tk.BooleanVar(value=False)
-        # Authorization confirmation belongs to one target entry. Editing the
-        # target invalidates the previous confirmation automatically.
-        self.target_var.trace_add("write", lambda *_: self.auth_var.set(False))
+        # All modules use this one target. Editing it invalidates authorization
+        # and refreshes derived domain labels instead of asking for it again.
         self.proxy_var = tk.StringVar(value="")
         self.max_depth_var = tk.StringVar(value="0")
         self.max_pages_var = tk.StringVar(value="150")
@@ -1695,6 +1874,10 @@ class ReconWeaveApp:
         self.fetch_js_var = tk.BooleanVar(value=True)
         self.extract_js_var = tk.BooleanVar(value=True)
         self.visit_discovered_var = tk.BooleanVar(value=True)
+        self.save_content_var = tk.BooleanVar(value=False)
+        self.content_search_var = tk.StringVar()
+        self.content_search_status_var = tk.StringVar(value="No crawl results yet.")
+        self.content_search_records = {}
         self.osint_crtsh_var = tk.BooleanVar(value=True)
         self.osint_wayback_var = tk.BooleanVar(value=True)
         self.osint_ddg_var = tk.BooleanVar(value=True)
@@ -1709,7 +1892,10 @@ class ReconWeaveApp:
         self.brute_mode_var = tk.StringVar(value="sequential")
         self.brute_log_all_var = tk.BooleanVar(value=False)
         self.subdomain_wordlist_var = tk.StringVar(value="builtin:subdomains")
-        self.subdomain_target_var = tk.StringVar(value="example.com")
+        self.subdomain_target_var = tk.StringVar(value="")
+        self.osint_target_summary_var = tk.StringVar(value="OSINT uses the target from Target Configuration.")
+        self.osint_target_url = ""
+        self.osint_target_host = ""
         self.wl_name_var = tk.StringVar()
         self.wl_path_var = tk.StringVar()
         self.sub_wl_name_var = tk.StringVar()
@@ -1720,6 +1906,15 @@ class ReconWeaveApp:
         self.brute_progress_bar_var = tk.DoubleVar(value=0)
 
         self.results_view_mode = tk.StringVar(value="grouped")
+        self.results_search_var = tk.StringVar()
+        self.results_category_filter_var = tk.StringVar(value="All categories")
+        self.results_status_filter_var = tk.StringVar(value="Any status")
+        self.results_filter_status_var = tk.StringVar(value="Showing all results")
+        self.brute_search_var = tk.StringVar()
+        self.brute_mode_filter_var = tk.StringVar(value="All modes")
+        self.brute_status_filter_var = tk.StringVar(value="Any status")
+        self.brute_filter_status_var = tk.StringVar(value="No brute results yet")
+        self.vhost_wordlist_var = tk.StringVar(value="builtin:subdomains")
         self.graph_style_var = tk.StringVar(value="OSINT Radial (interactive)")
 
         self.theme_fg = "#c9d1d9"
@@ -1746,6 +1941,8 @@ class ReconWeaveApp:
         self.osint_raw_data = []
         self.osint_structured = {}
 
+        self.target_var.trace_add("write", self.on_target_changed)
+        self._update_target_summaries()
         self.build_ui()
         self.root.after(120, self.process_queue)
         self.root.after(2000, self.auto_refresh_graph)
@@ -1769,6 +1966,46 @@ class ReconWeaveApp:
         s = len(res.get("secrets", []))
         self.stats_var.set(f"Pages: {p} | Dirs: {d} | Params: {pr} | Links: {l} | Secrets: {s}")
         self.root.after(1000, self.update_stats)
+
+    def _derived_subdomain_base(self):
+        """Derive the estimated registrable domain from the shared target URL."""
+        try:
+            hostname = normalize_hostname(urlsplit(normalize_target_url(self.target_var.get())).hostname or "")
+            try:
+                ipaddress.ip_address(hostname.strip("[]"))
+                return ""
+            except ValueError:
+                pass
+            root_domain = registrable_root_domain(hostname)
+            return "" if looks_like_public_suffix(root_domain) else root_domain
+        except (ValueError, TypeError, UnicodeError):
+            return ""
+
+    def _update_target_summaries(self):
+        base_domain = self._derived_subdomain_base()
+        self.subdomain_target_var.set(base_domain or "Requires a valid DNS hostname")
+        try:
+            target = normalize_target_url(self.target_var.get())
+            same_osint_origin = False
+            if self.osint_target_url:
+                try:
+                    same_osint_origin = origin_from_url(target) == origin_from_url(self.osint_target_url)
+                except ValueError:
+                    same_osint_origin = False
+            if self.osint_target_url and not same_osint_origin:
+                self.osint_target_summary_var.set(
+                    f"Showing OSINT results for {self.osint_target_url}; current target is {target}. Clear results before a new OSINT run."
+                )
+            elif self.osint_target_url:
+                self.osint_target_summary_var.set(f"OSINT results for: {self.osint_target_url}")
+            else:
+                self.osint_target_summary_var.set(f"Using shared target: {target}")
+        except ValueError:
+            self.osint_target_summary_var.set("Set a valid target in Crawl → Target Configuration.")
+
+    def on_target_changed(self, *_):
+        self.auth_var.set(False)
+        self._update_target_summaries()
 
     def load_config(self):
         try:
@@ -1857,6 +2094,8 @@ class ReconWeaveApp:
 
         if hasattr(self, 'log_text'):
             self.log_text.configure(bg=text_bg, fg=text_fg, insertbackground=fg, selectbackground=select_bg, selectforeground=select_fg, font=("Consolas", 10))
+        if hasattr(self, 'content_preview'):
+            self.content_preview.configure(bg=text_bg, fg=text_fg, insertbackground=fg, selectbackground=select_bg, selectforeground=select_fg, font=("Consolas", 10))
         if hasattr(self, 'tree_text'):
             self.tree_text.configure(bg=text_bg, fg=text_fg, insertbackground=fg, selectbackground=select_bg, selectforeground=select_fg)
             self.tree_text.tag_configure("dir", foreground=self.theme_accent, font=("Consolas", 11, "bold"))
@@ -1894,6 +2133,7 @@ class ReconWeaveApp:
 
         self.tab_crawl = ttk.Frame(self.notebook)
         self.tab_results = ttk.Frame(self.notebook)
+        self.tab_content = ttk.Frame(self.notebook)
         self.tab_brute = ttk.Frame(self.notebook)
         self.tab_osint = ttk.Frame(self.notebook)
         self.tab_secrets = ttk.Frame(self.notebook)
@@ -1902,6 +2142,7 @@ class ReconWeaveApp:
 
         self.notebook.add(self.tab_crawl, text="▶ Crawl")
         self.notebook.add(self.tab_results, text="📊 Results & Headers")
+        self.notebook.add(self.tab_content, text="🔎 Content Search")
         self.notebook.add(self.tab_brute, text="💥 Brute Session")
         self.notebook.add(self.tab_osint, text="🌐 OSINT & Dorking")
         self.notebook.add(self.tab_secrets, text="🔐 Secrets & Creds")
@@ -1910,6 +2151,7 @@ class ReconWeaveApp:
 
         self.build_crawl_tab()
         self.build_results_tab()
+        self.build_content_tab()
         self.build_brute_tab()
         self.build_osint_tab()
         self.build_secrets_tab()
@@ -1977,9 +2219,21 @@ class ReconWeaveApp:
         if not item: return
         self.brute_tree.selection_set(item)
         vals = self.brute_tree.item(item, "values")
-        if vals and len(vals) >= 3:
-            url = str(vals[2])
-            self.show_unified_context_menu(event, url=url)
+        if vals and len(vals) >= 4:
+            mode = str(vals[1])
+            target = str(vals[2])
+            candidate = str(vals[3])
+            url = target if mode == "VHost" else candidate
+            if url.startswith("http"):
+                if mode == "VHost":
+                    self.show_unified_context_menu(
+                        event, url=url, extra_label="📋 Copy VHost candidate",
+                        extra_cmd=lambda: self.copy_to_clipboard(candidate),
+                    )
+                else:
+                    self.show_unified_context_menu(event, url=url)
+            else:
+                self.copy_to_clipboard(url)
 
     def build_crawl_tab(self):
         tab = self.tab_crawl
@@ -2026,6 +2280,11 @@ class ReconWeaveApp:
         ttk.Checkbutton(checks_row2, text="Fetch JS files", variable=self.fetch_js_var).pack(side="left", padx=10)
         ttk.Checkbutton(checks_row2, text="Extract JS endpoints", variable=self.extract_js_var).pack(side="left", padx=10)
         ttk.Checkbutton(checks_row2, text="Visit discovered paths/files", variable=self.visit_discovered_var).pack(side="left", padx=10)
+
+        checks_row3 = ttk.Frame(opts_card)
+        checks_row3.grid(row=4, column=0, columnspan=6, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(checks_row3, text="Save fetched text content for searching", variable=self.save_content_var).pack(side="left", padx=10)
+        ttk.Label(checks_row3, text="Opt-in · 50,000 chars per URL · 5 million chars per crawl").pack(side="left", padx=4)
 
         buttons = ttk.Frame(container)
         buttons.pack(fill="x", pady=15)
@@ -2139,7 +2398,30 @@ class ReconWeaveApp:
         ttk.Radiobutton(toolbar, text="Grouped Tree", variable=self.results_view_mode, value="grouped", command=self.refresh_results).pack(side="left")
         ttk.Radiobutton(toolbar, text="Flat Table", variable=self.results_view_mode, value="flat", command=self.refresh_results).pack(side="left")
 
-        ttk.Label(toolbar, text="Right-click a path/URL to interact.").pack(side="right")
+        filters = ttk.Frame(tab, padding=(8, 2, 8, 6))
+        filters.pack(fill="x")
+        ttk.Label(filters, text="Search all result fields:").pack(side="left", padx=(0, 6))
+        search_entry = ttk.Entry(filters, textvariable=self.results_search_var, font=("Consolas", 10))
+        search_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(filters, text="Clear", command=lambda: self.results_search_var.set("")).pack(side="left", padx=(0, 10))
+        ttk.Label(filters, text="Category:").pack(side="left")
+        category_values = ["All categories"] + [label for _, label in DIAGRAM_CATEGORIES]
+        self.results_category_combo = ttk.Combobox(
+            filters, textvariable=self.results_category_filter_var,
+            values=category_values, state="readonly", width=20
+        )
+        self.results_category_combo.pack(side="left", padx=6)
+        self.results_category_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_results())
+        ttk.Label(filters, text="HTTP:").pack(side="left")
+        self.results_status_combo = ttk.Combobox(
+            filters, textvariable=self.results_status_filter_var,
+            values=["Any status", "2xx", "3xx", "4xx", "5xx", "No response"],
+            state="readonly", width=13
+        )
+        self.results_status_combo.pack(side="left", padx=6)
+        self.results_status_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_results())
+        ttk.Label(filters, textvariable=self.results_filter_status_var).pack(side="right", padx=(10, 0))
+        self.results_search_var.trace_add("write", lambda *_: self.refresh_results())
 
         frame = ttk.Frame(tab)
         frame.pack(fill="both", expand=True)
@@ -2162,55 +2444,150 @@ class ReconWeaveApp:
         hbar.grid(row=1, column=0, sticky="ew")
         self.results_tree.bind("<Button-3>", self.on_results_right_click)
 
+    def build_content_tab(self):
+        tab = self.tab_content
+        search_card = ttk.LabelFrame(tab, text="Search crawled URLs and saved response text", padding=12)
+        search_card.pack(fill="x", padx=10, pady=(10, 6))
+
+        search_row = ttk.Frame(search_card)
+        search_row.pack(fill="x")
+        ttk.Label(search_row, text="Search string:").pack(side="left", padx=(0, 8))
+        self.content_search_entry = ttk.Entry(search_row, textvariable=self.content_search_var, font=("Consolas", 11))
+        self.content_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(search_row, text="Clear", command=lambda: self.content_search_var.set("")).pack(side="left")
+        self.content_search_var.trace_add("write", lambda *_: self.refresh_content_search())
+
+        ttk.Label(
+            search_card,
+            text="Case-insensitive substring search. URLs are always searchable; decoded response text (including HTML source) is saved only when enabled in Crawl Options.",
+            foreground=self.theme_fg,
+        ).pack(anchor="w", pady=(7, 0))
+
+        action_row = ttk.Frame(tab, padding=(10, 2, 10, 6))
+        action_row.pack(fill="x")
+        ttk.Button(action_row, text="Open selected URL", command=self.open_selected_content).pack(side="left")
+        ttk.Button(action_row, text="Copy URL", command=self.copy_selected_content_url).pack(side="left", padx=6)
+        ttk.Button(action_row, text="Export Saved Content JSON", command=self.export_saved_content).pack(side="left")
+        ttk.Label(action_row, textvariable=self.content_search_status_var).pack(side="right")
+
+        paned = ttk.PanedWindow(tab, orient="vertical")
+        paned.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        results_frame = ttk.Frame(paned)
+        results_frame.rowconfigure(0, weight=1)
+        results_frame.columnconfigure(0, weight=1)
+        self.content_search_tree = ttk.Treeview(
+            results_frame, columns=("match", "url", "chars", "status"), show="headings"
+        )
+        self.content_search_tree.heading("match", text="Matched In")
+        self.content_search_tree.heading("url", text="URL")
+        self.content_search_tree.heading("chars", text="Saved Chars")
+        self.content_search_tree.heading("status", text="HTTP")
+        self.content_search_tree.column("match", width=125, stretch=False)
+        self.content_search_tree.column("url", width=760)
+        self.content_search_tree.column("chars", width=100, stretch=False, anchor="e")
+        self.content_search_tree.column("status", width=70, stretch=False, anchor="center")
+        content_vbar = ttk.Scrollbar(results_frame, orient="vertical", command=self.content_search_tree.yview)
+        content_hbar = ttk.Scrollbar(results_frame, orient="horizontal", command=self.content_search_tree.xview)
+        self.content_search_tree.configure(yscrollcommand=content_vbar.set, xscrollcommand=content_hbar.set)
+        self.content_search_tree.grid(row=0, column=0, sticky="nsew")
+        content_vbar.grid(row=0, column=1, sticky="ns")
+        content_hbar.grid(row=1, column=0, sticky="ew")
+        self.content_search_tree.bind("<<TreeviewSelect>>", self.show_selected_content)
+        self.content_search_tree.bind("<Double-1>", lambda _event: self.open_selected_content())
+        paned.add(results_frame, weight=3)
+
+        preview_frame = ttk.LabelFrame(paned, text="Saved response preview", padding=8)
+        self.content_preview = scrolledtext.ScrolledText(preview_frame, wrap="word", height=12, font=("Consolas", 10), state="disabled")
+        self.content_preview.pack(fill="both", expand=True)
+        paned.add(preview_frame, weight=2)
+        self.refresh_content_search()
+
     def build_brute_tab(self):
         tab = self.tab_brute
-        found_lf = ttk.LabelFrame(tab, text="Found directories / paths", padding=8)
-        found_lf.pack(fill="x", padx=8, pady=4)
-        found_inner = ttk.Frame(found_lf)
-        found_inner.pack(fill="x")
+        mode_tabs = ttk.Notebook(tab)
+        mode_tabs.pack(fill="x", padx=8, pady=(8, 4))
+        self.brute_mode_tabs = mode_tabs
 
-        self.found_tree = ttk.Treeview(found_inner, columns=("path", "source"), show="headings", height=6)
+        directory_tab = ttk.Frame(mode_tabs, padding=8)
+        subdomain_tab = ttk.Frame(mode_tabs, padding=12)
+        vhost_tab = ttk.Frame(mode_tabs, padding=12)
+        mode_tabs.add(directory_tab, text="Directory Brute")
+        mode_tabs.add(subdomain_tab, text="DNS Subdomain Brute")
+        mode_tabs.add(vhost_tab, text="VHost Brute")
+
+        found_lf = ttk.LabelFrame(directory_tab, text="Crawl paths / selected bases", padding=8)
+        found_lf.pack(fill="both", expand=True)
+        found_inner = ttk.Frame(found_lf)
+        found_inner.pack(fill="both", expand=True)
+
+        self.found_tree = ttk.Treeview(found_inner, columns=("path", "source"), show="headings", height=5)
         self.found_tree.heading("path", text="Path / base")
         self.found_tree.heading("source", text="Source")
-        self.found_tree.column("path", width=520)
-        self.found_tree.column("source", width=160)
+        self.found_tree.column("path", width=650)
+        self.found_tree.column("source", width=160, stretch=False)
         found_vbar = ttk.Scrollbar(found_inner, orient="vertical", command=self.found_tree.yview)
         self.found_tree.configure(yscrollcommand=found_vbar.set)
         self.found_tree.pack(side="left", fill="both", expand=True)
         found_vbar.pack(side="right", fill="y")
         self.found_tree.bind("<Button-3>", self.on_found_tree_right_click)
 
-        btns = ttk.Frame(found_lf)
-        btns.pack(fill="x", pady=8)
-        ttk.Button(btns, text="⟳ Refresh Found", command=self.refresh_found_dirs).pack(side="left")
-        self.brute_start_selected_btn = ttk.Button(btns, text="▶ Brute Selected", command=self.start_brute_selected)
+        dir_btns = ttk.Frame(found_lf)
+        dir_btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(dir_btns, text="⟳ Refresh Found", command=self.refresh_found_dirs).pack(side="left")
+        self.brute_start_selected_btn = ttk.Button(dir_btns, text="▶ Brute Selected", command=self.start_brute_selected)
         self.brute_start_selected_btn.pack(side="left", padx=6)
-        self.brute_start_all_btn = ttk.Button(btns, text="▶ Brute All Found Dirs", command=self.start_brute_all)
+        self.brute_start_all_btn = ttk.Button(dir_btns, text="▶ Brute All Found", command=self.start_brute_all)
         self.brute_start_all_btn.pack(side="left")
-        self.brute_stop_btn = ttk.Button(btns, text="■ Stop Brute", command=self.stop_brute, state="disabled")
-        self.brute_stop_btn.pack(side="left", padx=6)
-        ttk.Button(btns, text="✕ Clear Brute Results", command=self.clear_brute_results).pack(side="left")
-        ttk.Button(btns, text="⬇ Export Results", command=self.export_brute_results).pack(side="left", padx=6)
 
-        # Subdomain brute section
-        subdomain_card = ttk.LabelFrame(tab, text="Subdomain Brute", padding=8)
-        subdomain_card.pack(fill="x", padx=8, pady=4)
-        subdomain_inner = ttk.Frame(subdomain_card)
-        subdomain_inner.pack(fill="x")
+        ttk.Label(subdomain_tab, text="Base domain (derived from Target Configuration):", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(subdomain_tab, textvariable=self.subdomain_target_var, font=("Consolas", 11)).pack(anchor="w", pady=(0, 12))
+        subdomain_row = ttk.Frame(subdomain_tab)
+        subdomain_row.pack(fill="x", anchor="w")
+        ttk.Label(subdomain_row, text="DNS wordlist:").pack(side="left")
+        self.subdomain_wordlist_combo = ttk.Combobox(
+            subdomain_row, textvariable=self.subdomain_wordlist_var, width=30,
+            values=["builtin:subdomains"], state="readonly"
+        )
+        self.subdomain_wordlist_combo.pack(side="left", padx=8)
+        self.brute_start_subdomain_btn = ttk.Button(
+            subdomain_row, text="▶ Start DNS Subdomain Brute", command=self.start_subdomain_brute
+        )
+        self.brute_start_subdomain_btn.pack(side="left", padx=6)
+        ttk.Label(
+            subdomain_tab,
+            text="Resolves candidate names directly. Results are HTTP(S) checks, not a DNS zone transfer.",
+            foreground=self.theme_fg,
+        ).pack(anchor="w", pady=(12, 0))
 
-        ttk.Label(subdomain_inner, text="Target Domain:").pack(side="left", padx=4)
-        ttk.Entry(subdomain_inner, textvariable=self.subdomain_target_var, width=30).pack(side="left", padx=4)
-        ttk.Label(subdomain_inner, text="Subdomain Wordlist:").pack(side="left", padx=4)
-        self.subdomain_wordlist_combo = ttk.Combobox(subdomain_inner, textvariable=self.subdomain_wordlist_var, width=25, values=["builtin:subdomains"])
-        self.subdomain_wordlist_combo.pack(side="left", padx=4)
-        ttk.Button(subdomain_inner, text="▶ Brute Subdomains", command=self.start_subdomain_brute).pack(side="left", padx=6)
+        ttk.Label(vhost_tab, text="Virtual-host domain (derived from Target Configuration):", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(vhost_tab, textvariable=self.subdomain_target_var, font=("Consolas", 11)).pack(anchor="w", pady=(0, 12))
+        vhost_row = ttk.Frame(vhost_tab)
+        vhost_row.pack(fill="x", anchor="w")
+        ttk.Label(vhost_row, text="Hostname wordlist:").pack(side="left")
+        self.vhost_wordlist_combo = ttk.Combobox(
+            vhost_row, textvariable=self.vhost_wordlist_var, width=30,
+            values=["builtin:subdomains"], state="readonly"
+        )
+        self.vhost_wordlist_combo.pack(side="left", padx=8)
+        self.brute_start_vhost_btn = ttk.Button(
+            vhost_row, text="▶ Start VHost Brute", command=self.start_vhost_brute
+        )
+        self.brute_start_vhost_btn.pack(side="left", padx=6)
+        ttk.Label(
+            vhost_tab,
+            text=("Sends requests to the configured target with a candidate HTTP Host header. "
+                  "For HTTPS, TLS SNI remains the configured target hostname."),
+            foreground=self.theme_fg,
+            wraplength=900,
+        ).pack(anchor="w", pady=(12, 0))
 
-        controls = ttk.LabelFrame(tab, text="Brute configuration", padding=8)
+        controls = ttk.LabelFrame(tab, text="Shared request controls", padding=8)
         controls.pack(fill="x", padx=8, pady=4)
         row1 = ttk.Frame(controls)
         row1.pack(fill="x")
-        ttk.Label(row1, text="Wordlist").pack(side="left")
-        self.wordlist_combo = ttk.Combobox(row1, textvariable=self.brute_wordlist_var, width=35, values=["builtin:common"])
+        ttk.Label(row1, text="Directory wordlist:").pack(side="left")
+        self.wordlist_combo = ttk.Combobox(row1, textvariable=self.brute_wordlist_var, width=30, values=["builtin:common"], state="readonly")
         self.wordlist_combo.pack(side="left", padx=6)
         ttk.Button(row1, text="⟳ Refresh wordlists", command=self.refresh_wordlist_ui).pack(side="left")
         ttk.Checkbutton(row1, text="Log all responses", variable=self.brute_log_all_var).pack(side="left", padx=12)
@@ -2221,52 +2598,85 @@ class ReconWeaveApp:
         ttk.Entry(row2, textvariable=self.brute_threads_var, width=6).pack(side="left", padx=(2, 12))
         ttk.Label(row2, text="Delay sec").pack(side="left")
         ttk.Entry(row2, textvariable=self.brute_delay_var, width=6).pack(side="left", padx=(2, 12))
-        ttk.Label(row2, text="Max words/dir").pack(side="left")
+        ttk.Label(row2, text="Max words").pack(side="left")
         ttk.Entry(row2, textvariable=self.brute_max_var, width=8).pack(side="left", padx=(2, 12))
-        ttk.Label(row2, text="Interesting statuses").pack(side="left")
-        ttk.Entry(row2, textvariable=self.brute_statuses_var, width=35).pack(side="left", padx=(2, 12))
+        ttk.Label(row2, text="Interesting HTTP statuses").pack(side="left")
+        ttk.Entry(row2, textvariable=self.brute_statuses_var, width=28).pack(side="left", padx=(2, 12))
 
         row3 = ttk.Frame(controls)
         row3.pack(fill="x", pady=4)
-        ttk.Label(row3, text="Mode:").pack(side="left")
-        ttk.Radiobutton(row3, text="One-by-one (sequential)", variable=self.brute_mode_var, value="sequential").pack(side="left", padx=6)
-        ttk.Radiobutton(row3, text="Simultaneous (parallel thread pool)", variable=self.brute_mode_var, value="parallel").pack(side="left", padx=6)
-        ttk.Label(row3, text="Parallel can cause high traffic / DoS; use only in local labs.", foreground="#a00000").pack(side="left", padx=12)
+        ttk.Label(row3, text="Request mode:").pack(side="left")
+        ttk.Radiobutton(row3, text="Sequential", variable=self.brute_mode_var, value="sequential").pack(side="left", padx=6)
+        ttk.Radiobutton(row3, text="Parallel", variable=self.brute_mode_var, value="parallel").pack(side="left", padx=6)
+        ttk.Label(row3, text="Use conservative rates on shared or production systems.", foreground="#a00000").pack(side="left", padx=12)
 
-        # Brute progress bar
         progress_frame = ttk.Frame(controls)
         progress_frame.pack(fill="x", pady=4)
         ttk.Label(progress_frame, text="Progress:").pack(side="left")
         ttk.Label(progress_frame, textvariable=self.brute_progress_var).pack(side="left", padx=10)
         self.brute_progress_bar = ttk.Progressbar(controls, orient="horizontal", mode="determinate", style="Brute.Horizontal.TProgressbar")
         self.brute_progress_bar.pack(fill="x", pady=4)
+        self.brute_stop_btn = ttk.Button(progress_frame, text="■ Stop", command=self.stop_brute, state="disabled")
+        self.brute_stop_btn.pack(side="right")
 
         results_lf = ttk.LabelFrame(tab, text="Brute results", padding=8)
-        results_lf.pack(fill="both", expand=True, padx=8, pady=4)
-        self.brute_tree = ttk.Treeview(results_lf, columns=("time", "base", "url", "status", "length", "note"), show="headings", height=10)
-        self.brute_tree.heading("time", text="Time")
-        self.brute_tree.heading("base", text="Base")
-        self.brute_tree.heading("url", text="URL")
-        self.brute_tree.heading("status", text="Status")
-        self.brute_tree.heading("length", text="Length")
-        self.brute_tree.heading("note", text="Note")
+        results_lf.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        result_filters = ttk.Frame(results_lf)
+        result_filters.pack(fill="x", pady=(0, 6))
+        ttk.Label(result_filters, text="Search:").pack(side="left")
+        brute_search_entry = ttk.Entry(result_filters, textvariable=self.brute_search_var, font=("Consolas", 10))
+        brute_search_entry.pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(result_filters, text="Clear", command=lambda: self.brute_search_var.set("")).pack(side="left", padx=(0, 8))
+        ttk.Label(result_filters, text="Type:").pack(side="left")
+        self.brute_mode_filter_combo = ttk.Combobox(
+            result_filters, textvariable=self.brute_mode_filter_var,
+            values=["All modes", "Directory", "DNS Subdomain", "VHost"],
+            state="readonly", width=15
+        )
+        self.brute_mode_filter_combo.pack(side="left", padx=5)
+        ttk.Label(result_filters, text="HTTP:").pack(side="left")
+        self.brute_status_filter_combo = ttk.Combobox(
+            result_filters, textvariable=self.brute_status_filter_var,
+            values=["Any status", "Interesting only", "Errors only", "Redirects only", "2xx", "3xx", "4xx", "5xx"],
+            state="readonly", width=16
+        )
+        self.brute_status_filter_combo.pack(side="left", padx=5)
+        ttk.Button(result_filters, text="✕ Clear Results", command=self.clear_brute_results).pack(side="left", padx=(6, 0))
+        ttk.Label(result_filters, textvariable=self.brute_filter_status_var).pack(side="right", padx=(8, 0))
+        self.brute_search_var.trace_add("write", lambda *_: self.refresh_brute_results())
+        self.brute_mode_filter_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_brute_results())
+        self.brute_status_filter_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_brute_results())
+
+        self.brute_tree = ttk.Treeview(
+            results_lf, columns=("time", "mode", "target", "candidate", "status", "length", "note"),
+            show="headings", height=9
+        )
+        for column, label in (("time", "Time"), ("mode", "Type"), ("target", "Target / Base"),
+                              ("candidate", "Candidate"), ("status", "HTTP"),
+                              ("length", "Length"), ("note", "Note")):
+            self.brute_tree.heading(column, text=label)
         self.brute_tree.column("time", width=70, stretch=False)
-        self.brute_tree.column("base", width=220)
-        self.brute_tree.column("url", width=420)
-        self.brute_tree.column("status", width=60, stretch=False)
-        self.brute_tree.column("length", width=70, stretch=False)
-        self.brute_tree.column("note", width=220)
+        self.brute_tree.column("mode", width=115, stretch=False)
+        self.brute_tree.column("target", width=250)
+        self.brute_tree.column("candidate", width=370)
+        self.brute_tree.column("status", width=65, stretch=False, anchor="center")
+        self.brute_tree.column("length", width=75, stretch=False, anchor="e")
+        self.brute_tree.column("note", width=200)
         brute_vbar = ttk.Scrollbar(results_lf, orient="vertical", command=self.brute_tree.yview)
-        self.brute_tree.configure(yscrollcommand=brute_vbar.set)
+        brute_hbar = ttk.Scrollbar(results_lf, orient="horizontal", command=self.brute_tree.xview)
+        self.brute_tree.configure(yscrollcommand=brute_vbar.set, xscrollcommand=brute_hbar.set)
         self.brute_tree.pack(side="left", fill="both", expand=True)
         brute_vbar.pack(side="right", fill="y")
+        brute_hbar.pack(side="bottom", fill="x")
         self.brute_tree.bind("<Button-3>", self.on_brute_tree_right_click)
+        self.refresh_brute_results()
 
     def build_osint_tab(self):
         tab = self.tab_osint
         container = ttk.Frame(tab, padding=10)
         container.pack(fill="x")
 
+        ttk.Label(container, textvariable=self.osint_target_summary_var, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 8))
         opts_card = ttk.LabelFrame(container, text="Passive OSINT & Dorking Engines", padding=12)
         opts_card.pack(fill="x", pady=(0, 10))
 
@@ -2333,7 +2743,23 @@ class ReconWeaveApp:
         dirs_hbar.pack(side="bottom", fill="x")
         self.osint_dirs_tree.bind("<Button-3>", self.on_osint_dirs_right_click)
 
+    def _osint_results_match_target(self):
+        if not self.osint_target_url:
+            return False
+        try:
+            current_origin = origin_from_url(normalize_target_url(self.target_var.get()))
+            result_origin = origin_from_url(self.osint_target_url)
+            return current_origin == result_origin
+        except ValueError:
+            return False
+
     def crawl_selected_osint(self):
+        if not self._osint_results_match_target():
+            messagebox.showerror(
+                APP_NAME,
+                "These OSINT results were collected for a different target. Clear them and run OSINT again before using them."
+            )
+            return
         if not self.auth_var.get():
             messagebox.showerror(APP_NAME, "Confirm written authorization in Target Configuration before active crawling.")
             return
@@ -2375,22 +2801,24 @@ class ReconWeaveApp:
         show_dirs = self.osint_show_dirs_var.get()
 
         structured = {}
-        target_host = ""
-        try:
-            target_host = normalize_hostname(urlsplit(normalize_target_url(self.target_var.get())).hostname or "")
-        except (ValueError, TypeError):
-            target_host = ""
+        target_host = self.osint_target_host
 
         for url, src in self.osint_raw_data:
             try:
                 p = urlsplit(url)
                 host = normalize_hostname(p.hostname or "")
                 path = p.path or "/"
-                if not host: continue
+                if p.query:
+                    path += "?" + p.query
+                if not host:
+                    continue
                 if host not in structured:
                     structured[host] = {"dirs": {}, "is_sub": (host != target_host)}
-                structured[host]["dirs"][path] = (src, url)
-            except: pass
+                # Key by the complete canonical URL so query variants are not
+                # silently overwritten when they share the same path.
+                structured[host]["dirs"][url] = (src, path)
+            except (TypeError, ValueError, UnicodeError):
+                continue
 
         self.osint_structured = structured
         self.osint_hosts_tree.delete(*self.osint_hosts_tree.get_children())
@@ -2400,7 +2828,7 @@ class ReconWeaveApp:
             if not show_subs and is_sub: continue
             if search_term:
                 host_match = search_term in host.lower()
-                paths_match = any(search_term in p.lower() for p in data["dirs"].keys())
+                paths_match = any(search_term in candidate.lower() for candidate in data["dirs"].keys())
                 if not host_match and not paths_match: continue
             dirs_count = len(data["dirs"])
             if not show_dirs: dirs_count = 0
@@ -2413,15 +2841,18 @@ class ReconWeaveApp:
 
     def on_osint_host_select(self, event):
         selected = self.osint_hosts_tree.selection()
-        if not selected: return
+        if not selected:
+            self.osint_dirs_tree.delete(*self.osint_dirs_tree.get_children())
+            return
         host = selected[0]
         self.osint_dirs_tree.delete(*self.osint_dirs_tree.get_children())
         if not self.osint_show_dirs_var.get(): return
         data = self.osint_structured.get(host, {})
         search_term = self.osint_search_var.get().strip().lower()
-        for path, (src, full_url) in sorted(data.get("dirs", {}).items()):
-            if search_term and search_term not in path.lower() and search_term not in host.lower(): continue
-            self.osint_dirs_tree.insert("", "end", iid=full_url, values=(path, src))
+        for full_url, (src, display_path) in sorted(data.get("dirs", {}).items()):
+            if search_term and search_term not in full_url.lower() and search_term not in host.lower():
+                continue
+            self.osint_dirs_tree.insert("", "end", iid=full_url, values=(display_path, src))
 
     def start_osint(self):
         if not self.auth_var.get():
@@ -2445,6 +2876,16 @@ class ReconWeaveApp:
             "ddg": self.osint_ddg_var.get(), "proxy_url": self.proxy_var.get().strip() or None,
             "verify_tls": self.verify_tls_var.get()
         }
+        target_parts = urlsplit(target)
+        self.osint_raw_data = []
+        self.osint_structured = {}
+        self.osint_hosts_tree.delete(*self.osint_hosts_tree.get_children())
+        self.osint_dirs_tree.delete(*self.osint_dirs_tree.get_children())
+        self.osint_target_url = target
+        self.osint_target_host = normalize_hostname(target_parts.hostname or "")
+        self.osint_target_summary_var.set(f"OSINT results for: {target}")
+        if hasattr(self, "diagram_canvas"):
+            self.refresh_diagram()
 
         if not self.osint.start(target, opts):
             messagebox.showinfo(APP_NAME, "OSINT discovery is already running.")
@@ -2464,12 +2905,21 @@ class ReconWeaveApp:
             return
         self.osint_raw_data = []
         self.osint_structured = {}
+        self.osint_target_url = ""
+        self.osint_target_host = ""
+        self._update_target_summaries()
         self.osint_hosts_tree.delete(*self.osint_hosts_tree.get_children())
         self.osint_dirs_tree.delete(*self.osint_dirs_tree.get_children())
         self.osint_progress_bar['value'] = 0
         if hasattr(self, 'diagram_canvas'): self.refresh_diagram()
 
     def send_osint_to_brute(self):
+        if not self._osint_results_match_target():
+            messagebox.showerror(
+                APP_NAME,
+                "These OSINT results were collected for a different target. Clear them and run OSINT again before handing them off."
+            )
+            return
         selected_dirs = self.osint_dirs_tree.selection()
         selected_hosts = self.osint_hosts_tree.selection()
         items_to_send = []
@@ -2478,18 +2928,39 @@ class ReconWeaveApp:
         elif selected_hosts:
             for host in selected_hosts:
                 data = self.osint_structured.get(host, {})
-                for path, (src, full_url) in data.get("dirs", {}).items(): items_to_send.append(full_url)
+                for full_url in data.get("dirs", {}):
+                    items_to_send.append(full_url)
 
+        items_to_send = list(dict.fromkeys(items_to_send))
         if not items_to_send:
             messagebox.showinfo(APP_NAME, "Select Subdomains or Directories to send to Brute Session.")
             return
 
+        target_origin = origin_from_url(normalize_target_url(self.target_var.get()))
+        existing = set()
+        for item_id in self.found_tree.get_children(""):
+            values = self.found_tree.item(item_id, "values")
+            if values:
+                try:
+                    existing.add(normalize_brute_base(str(values[0]), target_origin))
+                except ValueError:
+                    existing.add(str(values[0]))
+
+        added = 0
         self.notebook.select(self.tab_brute)
         for url in items_to_send:
-            base = self._abs_base(url)
+            try:
+                base = normalize_brute_base(self._abs_base(url), target_origin)
+            except ValueError:
+                continue
+            if base in existing:
+                continue
             self.found_tree.insert("", 0, values=(base, "osint"))
+            existing.add(base)
+            added += 1
 
-        messagebox.showinfo(APP_NAME, f"Sent {len(items_to_send)} URLs to Brute Session.")
+        skipped = len(items_to_send) - added
+        messagebox.showinfo(APP_NAME, f"Added {added} unique URLs to Brute Session; skipped {skipped} duplicates.")
 
     def start_subdomain_brute(self):
         if not self.auth_var.get():
@@ -2499,8 +2970,11 @@ class ReconWeaveApp:
             messagebox.showinfo(APP_NAME, "Brute engine already running.")
             return
         target_domain = self.subdomain_target_var.get().strip()
-        if not target_domain:
-            messagebox.showerror(APP_NAME, "Please enter a target domain for subdomain brute.")
+        if not target_domain or target_domain == "Requires a valid DNS hostname":
+            messagebox.showerror(
+                APP_NAME,
+                "Subdomain discovery needs a valid DNS hostname. Set it once in Crawl → Target Configuration."
+            )
             return
         try:
             opts = self._brute_opts()
@@ -2527,10 +3001,54 @@ class ReconWeaveApp:
         if not self.bruter.start([validated_base], self.subdomain_wordlist_var.get(), opts, mode="subdomain"):
             messagebox.showinfo(APP_NAME, "Brute engine already running.")
             return
-        self.brute_start_selected_btn.config(state="disabled")
-        self.brute_start_all_btn.config(state="disabled")
-        self.brute_stop_btn.config(state="normal")
-        self.status_var.set("Subdomain brute started...")
+        self.set_brute_running_ui(True)
+        self.status_var.set("DNS subdomain brute started...")
+
+    def start_vhost_brute(self):
+        if not self.auth_var.get():
+            messagebox.showerror(APP_NAME, "You must confirm written authorization for the target.")
+            return
+        if self.bruter.running:
+            messagebox.showinfo(APP_NAME, "Brute engine already running.")
+            return
+        target_domain = self.subdomain_target_var.get().strip()
+        if not target_domain or target_domain == "Requires a valid DNS hostname":
+            messagebox.showerror(
+                APP_NAME,
+                "VHost discovery needs a DNS domain. Set a domain target in Crawl → Target Configuration."
+            )
+            return
+        try:
+            opts = self._brute_opts()
+            validated_base = self.bruter._normalize_subdomain_base(target_domain, opts["target_origin"])
+            if not validated_base:
+                messagebox.showerror(APP_NAME, "The VHost domain is outside the configured target scope or is invalid. Check the log.")
+                return
+            words = self.bruter.load_subdomain_wordlist(self.vhost_wordlist_var.get())
+            word_count = len(self.bruter._prepare_words(
+                words, "vhost", max(1, min(100000, int(opts.get("max_per_dir", 500))))
+            ))
+            domain = urlsplit(validated_base).hostname
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(APP_NAME, f"Invalid VHost configuration: {exc}")
+            return
+        if word_count == 0:
+            messagebox.showerror(APP_NAME, "The selected wordlist has no valid hostname labels.")
+            return
+        confirmation = (
+            f"This will send up to {word_count} requests to the configured target using candidate Host headers under {domain}.\n\n"
+            "The network destination remains the configured target. For HTTPS, SNI remains the configured target hostname.\n\n"
+            "Continue only when written authorization explicitly includes virtual-host discovery."
+        )
+        if opts.get("mode") == "parallel":
+            confirmation += "\n\nParallel mode can generate request bursts. Use sequential mode unless the approved test plan explicitly permits concurrency."
+        if not messagebox.askokcancel("Active VHost Discovery", confirmation):
+            return
+        if not self.bruter.start([domain], self.vhost_wordlist_var.get(), opts, mode="vhost"):
+            messagebox.showinfo(APP_NAME, "Brute engine is already running.")
+            return
+        self.set_brute_running_ui(True)
+        self.status_var.set("VHost brute started...")
 
     def export_brute_results(self):
         if self.bruter.running:
@@ -2547,7 +3065,8 @@ class ReconWeaveApp:
             if path.endswith(".txt"):
                 with open(path, "w", encoding="utf-8") as f:
                     for r in self.bruter.results:
-                        f.write(f"{r['time']} | {r['base']} | {r['url']} | {r['status']} | {r['length']} | {r['note']}\n")
+                        mode_label = {"directory": "Directory", "subdomain": "DNS Subdomain", "vhost": "VHost"}.get(r.get("mode", "directory"), r.get("mode", ""))
+                        f.write(f"{r.get('time', '')} | {mode_label} | {r.get('base', '')} | {r.get('candidate') or r.get('url', '')} | {r.get('status', '')} | {r.get('length', '')} | {r.get('note', '')}\n")
             else:
                 Path(path).write_text(json.dumps(self.bruter.results, indent=2, default=str), encoding="utf-8")
             messagebox.showinfo(APP_NAME, f"Brute results exported to:\n{path}")
@@ -2643,7 +3162,7 @@ class ReconWeaveApp:
         self.wordlist_box.pack(fill="both", expand=True, padx=10, pady=5)
 
         # Subdomain brute wordlists
-        sub_frm = ttk.LabelFrame(tab, text="Subdomain Brute Wordlists", padding=10)
+        sub_frm = ttk.LabelFrame(tab, text="DNS Subdomain / VHost Wordlists", padding=10)
         sub_frm.pack(fill="x", padx=10, pady=5)
         sub_form = ttk.Frame(sub_frm)
         sub_form.pack(fill="x")
@@ -2661,7 +3180,7 @@ class ReconWeaveApp:
         self.subdomain_wordlist_box = tk.Listbox(tab, height=8, font=("Consolas", 10))
         self.subdomain_wordlist_box.pack(fill="both", expand=True, padx=10, pady=5)
 
-        ttk.Label(tab, text="Path can be a file path or builtin:common/builtin:subdomains. Lines starting with # are ignored.").pack(anchor="w", padx=10)
+        ttk.Label(tab, text="DNS Subdomain and VHost modes share these hostname wordlists. Lines starting with # are ignored.").pack(anchor="w", padx=10)
         self.refresh_wordlist_ui()
 
     def build_diagram_tab(self):
@@ -2753,10 +3272,10 @@ class ReconWeaveApp:
         self.drag_node = None
         self.pan_last = None
 
-        target = self.target_var.get().strip() or "target"
+        target = self.osint_target_url or self.target_var.get().strip() or "target"
         origin = origin_from_url(target)
         netloc = urlsplit(origin).netloc or target
-        target_host = urlsplit(origin).hostname or ""
+        target_host = self.osint_target_host or (urlsplit(origin).hostname or "")
 
         self.graph_nodes.append({"id": "root", "x": 0.0, "y": 0.0, "r": 26, "url": origin, "type": "root", "label": netloc})
 
@@ -2769,12 +3288,14 @@ class ReconWeaveApp:
                 angle = i * step - math.pi / 2
                 x, y = R_SUB * math.cos(angle), R_SUB * math.sin(angle)
                 hid = f"host_{i}"
-                self.graph_nodes.append({"id": hid, "x": x, "y": y, "r": 18, "url": f"http://{host}", "type": "subdomain", "label": host[:25], "host": host})
+                host_url = urlunsplit((urlsplit(origin).scheme or "https", host, "/", "", ""))
+                self.graph_nodes.append({"id": hid, "x": x, "y": y, "r": 18, "url": host_url, "type": "subdomain", "label": host[:25], "host": host})
                 self.graph_edges.append({"a": "root", "b": hid, "dash": False})
 
         unique_paths = set()
         params_map = {}
         path_to_host = {}
+        path_to_url = {}
         all_urls = []
 
         for key in ["pages", "links", "js_files", "api_endpoints", "directories"]:
@@ -2782,8 +3303,7 @@ class ReconWeaveApp:
                 all_urls.append(item.get("url") or item.get("path") or "")
 
         for host, data in self.osint_structured.items():
-            for path, (src, full_url) in data.get("dirs", {}).items():
-                all_urls.append(full_url)
+            all_urls.extend(data.get("dirs", {}).keys())
 
         for u in all_urls:
             if not u: continue
@@ -2792,8 +3312,10 @@ class ReconWeaveApp:
                 host = parsed.hostname or target_host
                 path = parsed.path or "/"
                 if not path: continue
-                if host not in path_to_host: path_to_host[host] = set()
+                if host not in path_to_host:
+                    path_to_host[host] = set()
                 path_to_host[host].add(path)
+                path_to_url.setdefault((host, path), u)
                 unique_paths.add((host, path))
                 if parsed.query:
                     for k, v in parse_qsl(parsed.query, keep_blank_values=True):
@@ -2826,7 +3348,10 @@ class ReconWeaveApp:
                 ptype = "dir" if is_dir else "endpoint"
                 label = p.strip('/').split('/')[-1] or '/'
 
-                self.graph_nodes.append({"id": pid, "x": x, "y": y, "r": 8 if is_dir else 6, "url": f"http://{host}{p}", "type": ptype, "label": label[:15]})
+                node_url = path_to_url.get((host, p))
+                if not node_url:
+                    node_url = urlunsplit((urlsplit(origin).scheme or "https", host, p, "", ""))
+                self.graph_nodes.append({"id": pid, "x": x, "y": y, "r": 8 if is_dir else 6, "url": node_url, "type": ptype, "label": label[:15]})
                 self.graph_edges.append({"a": parent_id, "b": pid, "dash": True})
 
         self.render_graph()
@@ -3143,6 +3668,7 @@ class ReconWeaveApp:
                     self.log_text.see("end")
                 elif kind == "crawl_done":
                     self.refresh_results()
+                    self.refresh_content_search()
                     self.refresh_found_dirs()
                     self.refresh_diagram()
                     self.refresh_secrets()
@@ -3150,16 +3676,15 @@ class ReconWeaveApp:
                     self.crawl_stop_btn.config(state="disabled")
                     self.status_var.set("Crawl stopped." if payload else "Crawl finished.")
                 elif kind == "brute_result":
-                    self.brute_tree.insert("", 0, values=(payload.get("time", ""), payload.get("base", ""), payload.get("url", ""), payload.get("status", ""), payload.get("length", ""), payload.get("note", "")))
+                    self.refresh_brute_results()
                 elif kind == "brute_progress":
                     sent, total = payload
                     self.brute_progress_var.set(f"{sent} / {total} requests sent")
                     if total > 0:
                         self.brute_progress_bar['value'] = min(100.0, (sent / total) * 100)
                 elif kind == "brute_done":
-                    self.brute_start_selected_btn.config(state="normal")
-                    self.brute_start_all_btn.config(state="normal")
-                    self.brute_stop_btn.config(state="disabled")
+                    self.set_brute_running_ui(False)
+                    self.refresh_brute_results()
                     self.refresh_diagram()
                     self.status_var.set("Brute stopped." if payload else "Brute finished.")
                 elif kind == "osint_progress":
@@ -3204,6 +3729,7 @@ class ReconWeaveApp:
                 "crawl_sitemap": bool(self.crawl_sitemap_var.get()), "crawl_robots": bool(self.crawl_robots_var.get()),
                 "fetch_js": bool(self.fetch_js_var.get()), "extract_js": bool(self.extract_js_var.get()),
                 "visit_discovered": bool(self.visit_discovered_var.get()),
+                "save_content": bool(self.save_content_var.get()),
                 "proxy_url": self.proxy_var.get().strip(),
             }
         except ValueError:
@@ -3246,6 +3772,7 @@ class ReconWeaveApp:
     def _item_label(self, key, item):
         if isinstance(item, dict):
             if key == "pages": return item.get("url", "")
+            if key == "saved_content": return item.get("url", "")
             if key == "directories": return item.get("path", "")
             if key == "forms": return item.get("action", "")
             if key == "inputs": return item.get("name", "")
@@ -3262,6 +3789,9 @@ class ReconWeaveApp:
     def _item_detail(self, key, item):
         if not isinstance(item, dict): return ""
         if key == "pages": return f"status={item.get('status')} depth={item.get('depth')} length={item.get('length')}"
+        if key == "saved_content":
+            suffix = " · truncated" if item.get("truncated") else ""
+            return f"{item.get('saved_chars', len(item.get('content', ''))):,} chars · {item.get('content_type', 'text')}{suffix}"
         if key == "directories": return item.get("source", "")
         if key == "forms": return f"method={item.get('method')} inputs={item.get('input_names', '')}"
         if key == "inputs": return item.get("form_action") or "outside-form"
@@ -3277,38 +3807,129 @@ class ReconWeaveApp:
 
     def refresh_results(self):
         self.results_tree.delete(*self.results_tree.get_children())
+        query = self.results_search_var.get().strip().casefold()
+        selected_category = self.results_category_filter_var.get()
+        category_filter = selected_category != "All categories"
+        status_filter = self.results_status_filter_var.get()
+        total_items = sum(len(self.crawler.results.get(key, [])) for key, _label in DIAGRAM_CATEGORIES)
+        visible_items = 0
+        has_filter = bool(query or category_filter or status_filter != "Any status")
 
-        if self.results_view_mode.get() == "flat":
-            for key, label in DIAGRAM_CATEGORIES:
-                for item in self.crawler.results.get(key, [])[:2000]:
+        for key, label in DIAGRAM_CATEGORIES:
+            if category_filter and selected_category != label:
+                continue
+            items = self.crawler.results.get(key, [])
+            matched = []
+            for item in items:
+                if status_filter != "Any status":
+                    if "status" not in item:
+                        continue
+                    try:
+                        item_status = int(item.get("status", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if status_filter == "No response" and item_status != 0:
+                        continue
+                    if status_filter in ("2xx", "3xx", "4xx", "5xx") and item_status // 100 != int(status_filter[0]):
+                        continue
+                if query:
+                    item_text = " ".join((
+                        key, label, self._item_label(key, item), self._item_detail(key, item),
+                        json.dumps(item, ensure_ascii=False, default=str),
+                    )).casefold()
+                    if query not in item_text:
+                        continue
+                matched.append(item)
+            visible_items += len(matched)
+            if has_filter and not matched:
+                continue
+
+            if self.results_view_mode.get() == "flat":
+                for item in matched[:2000]:
                     self.results_tree.insert("", "end", values=(label, self._item_label(key, item), self._item_detail(key, item)))
-        else:
-            for key, label in DIAGRAM_CATEGORIES:
-                items = self.crawler.results.get(key, [])
-                parent = self.results_tree.insert("", "end", values=(label, f"{len(items)} items", ""), tags=("category",))
+                continue
 
-                if key == "parameters":
-                    grouped = {}
-                    for item in items:
-                        p = item.get("path", "") or urlsplit(item.get("url", "")).path
-                        grouped.setdefault(p, []).append(item)
+            parent = self.results_tree.insert("", "end", values=(label, f"{len(matched)} items", ""), tags=("category",))
+            if key == "parameters":
+                grouped = {}
+                for item in matched:
+                    try:
+                        path = item.get("path", "") or urlsplit(item.get("url", "")).path
+                    except ValueError:
+                        path = item.get("path", "")
+                    grouped.setdefault(path, []).append(item)
+                for path, params in sorted(grouped.items()):
+                    p_node = self.results_tree.insert(parent, "end", values=(key, path, f"{len(params)} unique params"), tags=("endpoint",))
+                    seen_params = set()
+                    for param in params:
+                        pname = param.get("name", "")
+                        if pname in seen_params:
+                            continue
+                        seen_params.add(pname)
+                        pval = param.get("value", "")
+                        display_val = f"{pname}={pval}" if pval else pname
+                        self.results_tree.insert(p_node, "end", values=(key, display_val, param.get("url", "")))
+            else:
+                for item in matched[:2000]:
+                    self.results_tree.insert(parent, "end", values=(key, self._item_label(key, item), self._item_detail(key, item)))
 
-                    for path, params in sorted(grouped.items()):
-                        p_node = self.results_tree.insert(parent, "end", values=(key, path, f"{len(params)} unique params"), tags=("endpoint",))
-                        seen_params = set()
-                        for param in params:
-                            pname = param.get('name', '')
-                            if pname in seen_params: continue
-                            seen_params.add(pname)
-                            pval = param.get('value', '')
-                            display_val = f"{pname}={pval}" if pval else pname
-                            self.results_tree.insert(p_node, "end", values=(key, display_val, param.get('url', '')))
-                else:
-                    for item in items[:2000]:
-                        self.results_tree.insert(parent, "end", values=(key, self._item_label(key, item), self._item_detail(key, item)))
+        self.results_tree.tag_configure("category", font=("Segoe UI", 10, "bold"))
+        self.results_tree.tag_configure("endpoint", foreground="#f0883e", font=("Consolas", 10, "bold"))
+        self.results_filter_status_var.set(f"Showing {visible_items:,} / {total_items:,} matching items")
 
-            self.results_tree.tag_configure("category", font=("Segoe UI", 10, "bold"))
-            self.results_tree.tag_configure("endpoint", foreground="#f0883e", font=("Consolas", 10, "bold"))
+    def refresh_brute_results(self):
+        if not hasattr(self, "brute_tree"):
+            return
+        self.brute_tree.delete(*self.brute_tree.get_children())
+        query = self.brute_search_var.get().strip().casefold()
+        mode_filter = self.brute_mode_filter_var.get()
+        status_filter = self.brute_status_filter_var.get()
+        mode_labels = {"directory": "Directory", "subdomain": "DNS Subdomain", "vhost": "VHost"}
+        visible = 0
+
+        for result in reversed(list(self.bruter.results)):
+            mode = result.get("mode", "directory")
+            label = mode_labels.get(mode, mode.title())
+            status = int(result.get("status", 0) or 0)
+            note = str(result.get("note", "")).casefold()
+            if mode_filter != "All modes" and label != mode_filter:
+                continue
+            if status_filter == "Interesting only" and not note.startswith("interesting"):
+                continue
+            if status_filter == "Errors only" and status != 0:
+                continue
+            if status_filter == "Redirects only" and not (300 <= status < 400 or note.startswith("redirect")):
+                continue
+            if status_filter in ("2xx", "3xx", "4xx", "5xx") and status // 100 != int(status_filter[0]):
+                continue
+            candidate = result.get("candidate") or result.get("url", "")
+            row_text = " ".join(str(value) for value in (
+                result.get("time", ""), label, result.get("base", ""),
+                candidate, result.get("url", ""), status,
+                result.get("length", ""), result.get("note", ""),
+            )).casefold()
+            if query and query not in row_text:
+                continue
+            visible += 1
+            tag = "error" if status == 0 else "redirect" if 300 <= status < 400 else "interesting" if note.startswith("interesting") else ""
+            self.brute_tree.insert("", "end", values=(
+                result.get("time", ""), label, result.get("base", ""), candidate,
+                status, result.get("length", ""), result.get("note", ""),
+            ), tags=(tag,) if tag else ())
+
+        self.brute_tree.tag_configure("interesting", foreground="#3fb950")
+        self.brute_tree.tag_configure("redirect", foreground="#d29922")
+        self.brute_tree.tag_configure("error", foreground="#f85149")
+        self.brute_filter_status_var.set(f"Showing {visible:,} / {len(self.bruter.results):,}")
+
+    def set_brute_running_ui(self, running):
+        state = "disabled" if running else "normal"
+        for attr in ("brute_start_selected_btn", "brute_start_all_btn",
+                     "brute_start_subdomain_btn", "brute_start_vhost_btn"):
+            button = getattr(self, attr, None)
+            if button is not None:
+                button.config(state=state)
+        self.brute_stop_btn.config(state="normal" if running else "disabled")
 
     def clear_results(self):
         if self.crawler.running:
@@ -3316,9 +3937,98 @@ class ReconWeaveApp:
             return
         self.crawler.reset()
         self.refresh_results()
+        self.refresh_content_search()
         self.refresh_found_dirs()
         self.refresh_diagram()
         self.refresh_secrets()
+
+    def refresh_content_search(self):
+        if not hasattr(self, "content_search_tree"):
+            return
+        self.content_search_tree.delete(*self.content_search_tree.get_children())
+        query = self.content_search_var.get()
+        records = search_content_records(self.crawler.results, query)
+        self.content_search_records = {}
+        shown = records[:3000]
+        for index, record in enumerate(shown):
+            iid = f"content_{index}"
+            content = record.get("content", "")
+            self.content_search_tree.insert(
+                "", "end", iid=iid,
+                values=(record.get("match", ""), record.get("url", ""),
+                        f"{len(content):,}" if content else "—", record.get("status", "")),
+            )
+            self.content_search_records[iid] = record
+        saved_count = len(self.crawler.results.get("saved_content", []))
+        stored_chars = sum(item.get("saved_chars", len(item.get("content", "")))
+                           for item in self.crawler.results.get("saved_content", []))
+        suffix = f" · showing {len(shown):,}/{len(records):,}" if len(records) > len(shown) else ""
+        self.content_search_status_var.set(
+            f"{len(records):,} matches · {saved_count:,} saved URLs · {stored_chars:,} chars stored{suffix}"
+        )
+        self.show_selected_content()
+
+    def _selected_content_record(self):
+        selection = self.content_search_tree.selection() if hasattr(self, "content_search_tree") else ()
+        return self.content_search_records.get(selection[0]) if selection else None
+
+    def show_selected_content(self, _event=None):
+        if not hasattr(self, "content_preview"):
+            return
+        record = self._selected_content_record()
+        if not record:
+            preview = "Select a result to preview its saved response text.\n\n"
+            preview += "URL-only matches can still be opened even when page-text saving was disabled."
+        elif not record.get("content"):
+            preview = (
+                f"URL: {record.get('url', '')}\n"
+                f"HTTP status: {record.get('status', 'unknown')}\n\n"
+                "No response text was saved for this URL. Enable 'Save fetched text content for searching' "
+                "in Crawl Options before the next crawl to search page text."
+            )
+        else:
+            preview = (
+                f"URL: {record.get('url', '')}\n"
+                f"Content-Type: {record.get('content_type', 'unknown')}\n"
+                f"Saved characters: {len(record.get('content', '')):,}"
+                f"{' (truncated by storage limit)' if record.get('truncated') else ''}\n"
+                f"HTTP status: {record.get('status', 'unknown')}\n"
+                + "=" * 78 + "\n\n" + record.get("content", "")
+            )
+        self.content_preview.configure(state="normal")
+        self.content_preview.delete("1.0", "end")
+        self.content_preview.insert("1.0", preview)
+        self.content_preview.configure(state="disabled")
+
+    def open_selected_content(self):
+        record = self._selected_content_record()
+        if record and record.get("url", "").startswith(("http://", "https://")):
+            self.open_in_browser(record["url"])
+
+    def copy_selected_content_url(self):
+        record = self._selected_content_record()
+        if record and record.get("url"):
+            self.copy_to_clipboard(record["url"])
+
+    def export_saved_content(self):
+        if self.crawler.running:
+            messagebox.showinfo(APP_NAME, "Stop the crawl before exporting a consistent content snapshot.")
+            return
+        saved = self.crawler.results.get("saved_content", [])
+        if not saved:
+            messagebox.showinfo(APP_NAME, "No saved content yet. Enable content saving in Crawl Options and run a crawl.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON", "*.json")],
+            initialfile="reconweave_saved_content.json",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+            messagebox.showinfo(APP_NAME, f"Exported saved text for {len(saved)} URLs to:\n{path}")
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Content export failed: {exc}")
 
     def export_results_json(self):
         if self.crawler.running:
@@ -3470,10 +4180,8 @@ class ReconWeaveApp:
         if not self.bruter.start(bases, self.brute_wordlist_var.get(), opts, mode="directory"):
             messagebox.showinfo(APP_NAME, "Brute engine is already running.")
             return
-        self.brute_start_selected_btn.config(state="disabled")
-        self.brute_start_all_btn.config(state="disabled")
-        self.brute_stop_btn.config(state="normal")
-        self.status_var.set("Bruting...")
+        self.set_brute_running_ui(True)
+        self.status_var.set("Directory brute started...")
 
     def stop_brute(self):
         self.bruter.stop()
@@ -3484,7 +4192,7 @@ class ReconWeaveApp:
             messagebox.showinfo(APP_NAME, "Stop the brute session before clearing its results.")
             return
         self.bruter.results = []
-        self.brute_tree.delete(*self.brute_tree.get_children())
+        self.refresh_brute_results()
 
     def refresh_wordlist_ui(self):
         if hasattr(self, "wordlist_box"):
@@ -3508,6 +4216,10 @@ class ReconWeaveApp:
             self.subdomain_wordlist_combo["values"] = sub_values
             current = self.subdomain_wordlist_var.get().strip()
             if not current or current not in sub_values: self.subdomain_wordlist_var.set("builtin:subdomains")
+        if hasattr(self, "vhost_wordlist_combo"):
+            self.vhost_wordlist_combo["values"] = sub_values
+            current = self.vhost_wordlist_var.get().strip()
+            if not current or current not in sub_values: self.vhost_wordlist_var.set("builtin:subdomains")
 
     def add_wordlist(self):
         name = self.wl_name_var.get().strip()

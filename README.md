@@ -2,9 +2,11 @@
 
 **Attack-surface mapping · Web crawling · Passive OSINT · Secret-pattern detection**
 
-ReconWeave is a desktop reconnaissance helper for authorised security assessments and lab environments. It combines a Tkinter interface with a bounded HTTP crawler, URL and form extraction, JavaScript endpoint heuristics, passive OSINT lookups, regex-based secret detection, and scoped directory/subdomain discovery.
+ReconWeave is a desktop reconnaissance helper for authorised security assessments and lab environments. It combines a Tkinter interface with a bounded HTTP crawler, URL and form extraction, JavaScript endpoint heuristics, passive OSINT lookups, regex-based secret detection, and scoped directory, DNS subdomain, and VHost discovery.
 
-> **Use only within written authorisation and the agreed scope.** ReconWeave has an authorisation checkbox and confirmation prompts as guardrails, not as proof of permission. You are responsible for validating the exact hosts, ports, protocols, request rate, and activities approved by the asset owner.
+> **Use only within written authorisation and the agreed scope.**
+>
+> ReconWeave has an authorisation checkbox and confirmation prompts as guardrails, not as proof of permission. You are responsible for validating the exact hosts, ports, protocols, request rate, and activities approved by the asset owner.
 
 ## Features
 
@@ -18,12 +20,23 @@ ReconWeave is a desktop reconnaissance helper for authorised security assessment
 
 Endpoint extraction is heuristic rather than a JavaScript parser. Minified code, dynamically generated routes, framework-specific APIs, and unusual syntax may be missed; regex matches can also be false positives.
 
+### Page content storage and search
+
+- Optional saving of decoded text responses during a crawl. Enable **Save fetched text content for searching** in Crawl Options before starting.
+- Case-insensitive substring search across discovered URLs and saved response text. For example, searching for `front` finds URLs containing `front` and pages whose saved response text contains `front`.
+- Search results show whether the match came from the URL, the response content, or both. Select a result to preview its saved text, or open/copy its URL.
+- Saved content can be exported separately as JSON. The normal crawl-results JSON export also includes the `saved_content` category.
+- Storage is bounded to **50,000 characters per URL** and **5 million characters per crawl**. Saving is opt-in and disabled by default.
+
+The crawler stores decoded response text as received, including HTML source, JavaScript, JSON, XML, and plain text when the response is recognised as text. Binary assets such as images and PDFs are not saved as page text. Text beyond the storage limits is truncated or skipped. URL search works even when content saving is disabled; searching response bodies requires saving to have been enabled for that crawl.
+
 ### Passive OSINT
 
 - Certificate Transparency data from `crt.sh`.
 - Historical URLs from the Internet Archive CDX API.
 - Optional DuckDuckGo results when a compatible `ddgs` or `duckduckgo-search` package is installed.
 - Domain-boundary filtering before OSINT results are shown.
+- OSINT reuses the single target in **Target Configuration**; results retain the target they were collected for, and equivalent URLs from different providers are de-duplicated.
 
 Passive OSINT asks third-party providers for public data. It does not establish that a discovered host is in your contractual scope. Review hosts individually before launching active requests.
 
@@ -31,22 +44,25 @@ Passive OSINT asks third-party providers for public data. It does not establish 
 
 The scanner searches fetched textual responses for patterns resembling cloud identifiers, API tokens, JWTs, private-key headers, internal IPv4 addresses, email addresses, and generic hard-coded secrets.
 
-Matches are **unverified leads**, not proof that a credential is valid or exploitable. False positives and false negatives are expected. Results can contain sensitive material, so protect exports and delete them when no longer needed.
+Matches are **unverified leads**, not proof that a credential is valid or exploitable. False positives and false negatives are expected. Results can contain sensitive material, so protect exports and delete them when no longer needed. Saved page content may also contain sensitive information; protect it and export only what you need.
 
-### Directory and subdomain discovery
+### Directory, subdomain, and VHost discovery
 
-- Built-in common wordlists and user-supplied wordlists.
-- Sequential or parallel directory checks, with configurable request delay, concurrency, timeout, proxy, and interesting HTTP statuses.
-- Subdomain checks use validated DNS-label candidates and are restricted to the configured target's estimated domain scope.
+- Built-in common wordlists and user-supplied wordlists, organised into separate Directory, DNS Subdomain, and VHost modes in Brute Session.
+- Sequential or parallel checks across the brute modes, with configurable request delay, concurrency, timeout, proxy, and interesting HTTP statuses.
+- DNS subdomain checks use validated hostname candidates and are restricted to the configured target's estimated domain scope.
+- VHost checks keep the network destination fixed to the configured target and send each validated candidate as the HTTP `Host` header. Candidates are generated beneath the target's derived domain and do not change the network destination.
+- For HTTPS VHost checks, TLS SNI remains the configured target hostname. Virtual hosts that require a different SNI value may therefore not be identified by this mode. Response status and length are shown for review; automatic wildcard-response baseline suppression is not included.
+- Brute results support case-insensitive string search, mode filtering, HTTP status/status-class filtering, and JSON or text export. Crawl results support string search, category filtering, and HTTP status-class filtering (for result types that include a status).
 - Copy a generated `ffuf` command from the context menu; review the command and scope before running it.
 
 Parallel mode can create significant request bursts even when a per-worker delay is set. Use conservative settings against shared or production systems. The bundled root-domain logic is a **best-effort heuristic**, not a complete Public Suffix List. Be especially careful with country-code suffixes and multi-tenant hosting domains. When uncertain, disable subdomain expansion and use an explicit host allowlist.
 
 ### Results, visualisation, and export
 
-- Tabs: **Crawl**, **Results & Headers**, **Brute Session**, **OSINT & Dorking**, **Secrets & Creds**, **Wordlists / Config**, and **Graph & Tree View**.
+- Tabs: **Crawl**, **Results & Headers**, **Content Search**, **Brute Session**, **OSINT & Dorking**, **Secrets & Creds**, **Wordlists / Config**, and **Graph & Tree View**.
 - Dark, Light, and Cyber interface themes.
-- JSON exports for crawl, brute, and secret results; URL-list, Graphviz DOT, and Mermaid exports for visualisation.
+- JSON exports for crawl, saved content, brute, and secret results; URL-list, Graphviz DOT, and Mermaid exports for visualisation.
 
 Missing security headers and server banners are observations. They are not, by themselves, confirmation of an exploitable vulnerability.
 
@@ -80,16 +96,17 @@ cd ReconWeave
 python main.py
 ```
 
-On Linux, if the GUI does not open, verify that the Tkinter package is installed and that a graphical display is available. ReconWeave is a desktop Tk application; a headless SSH shell alone is not sufficient to show its interface.
+On Linux, if the GUI does not open, verify that the Tkinter package is installed and that a graphical display is available. ReconWeave is a desktop Tk application; a headless SSH shell alone is not sufficient to show the interface.
 
 ## Basic workflow
 
 1. Start ReconWeave and enter the exact authorised target URL in **Target Configuration**.
 2. Confirm that written authorisation covers the target, protocol, port, and planned activity. Editing the target URL clears the confirmation.
 3. Start with a conservative crawl: a low page cap, a positive delay, TLS verification enabled, and subdomain inclusion disabled unless it is explicitly in scope.
-4. Review **Results & Headers**, **Secrets & Creds**, and **Graph & Tree View**. Treat findings as leads and verify them manually.
-5. Before active directory or subdomain discovery, review the selected bases and wordlist. Keep parallelism low on shared systems and stop immediately if the owner requests it.
-6. Export only the data you need. Secret exports may contain credentials or personal information.
+4. Enable **Save fetched text content for searching** before the crawl when body-text searches are needed. URL search remains available without it.
+5. Review **Results & Headers**, **Content Search**, **Secrets & Creds**, and **Graph & Tree View**. Treat findings as leads and verify them manually.
+6. Before active directory or subdomain discovery, review the selected bases and wordlist. Keep parallelism low on shared systems and stop immediately if the owner requests it.
+7. Export only the data you need. Secret and page-content exports may contain credentials or personal information.
 
 ### Using Burp Suite or OWASP ZAP
 
@@ -104,6 +121,7 @@ The accompanying `test_reconweave.py` exercises URL normalization, scheme/port s
 
 ```bash
 python -m unittest -v test_reconweave.py
+python -m unittest -v test_vhost_features.py
 python -m py_compile main.py
 ```
 
@@ -113,7 +131,8 @@ python -m py_compile main.py
 ReconWeave/
 ├── main.py              # Desktop application
 ├── README.md            # Project documentation
-├── test_reconweave.py   # Local regression tests
+├── test_reconweave.py   # Existing local regression tests
+├── test_vhost_features.py # Local VHost and HTTP Host-header tests
 └── LICENSE              # Include the repository's actual license file
 ```
 
@@ -121,4 +140,4 @@ ReconWeave/
 
 **Author:** Aryan Giri · `giriaryan694-a11y`
 
-Apache2.0
+Apache 2.0

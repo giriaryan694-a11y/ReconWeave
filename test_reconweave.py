@@ -100,7 +100,6 @@ class ReconWeaveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reconweave.normalize_target_url("https://example.com:99999")
 
-
     def test_brute_base_normalization_rejects_other_schemes_and_handles_hidden_dirs(self):
         self.assertEqual(
             reconweave.normalize_brute_base("HTTPS://Example.com/admin", "https://example.com/"),
@@ -180,7 +179,6 @@ class ReconWeaveTests(unittest.TestCase):
             {"username", "password"},
         )
         self.assertEqual(parser.forms[0]["action"], "https://example.com/session")
-
 
     def test_crawler_integration_finds_forms_scripts_and_api_calls(self):
         crawler = reconweave.Crawler(self.app)

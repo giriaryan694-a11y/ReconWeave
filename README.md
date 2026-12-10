@@ -48,19 +48,28 @@ Matches are **unverified leads**, not proof that a credential is valid or exploi
 
 ### Directory, subdomain, and VHost discovery
 
-- Built-in common wordlists and user-supplied wordlists, organised into separate Directory, DNS Subdomain, and VHost modes in Brute Session.
-- Sequential or parallel checks across the brute modes, with configurable request delay, concurrency, timeout, proxy, and interesting HTTP statuses.
-- DNS subdomain checks use validated hostname candidates and are restricted to the configured target's estimated domain scope.
-- VHost checks keep the network destination fixed to the configured target and send each validated candidate as the HTTP `Host` header. Candidates are generated beneath the target's derived domain and do not change the network destination.
-- For HTTPS VHost checks, TLS SNI remains the configured target hostname. Virtual hosts that require a different SNI value may therefore not be identified by this mode. Response status and length are shown for review; automatic wildcard-response baseline suppression is not included.
-- Brute results support case-insensitive string search, mode filtering, HTTP status/status-class filtering, and JSON or text export. Crawl results support string search, category filtering, and HTTP status-class filtering (for result types that include a status).
-- Copy a generated `ffuf` command from the context menu; review the command and scope before running it.
+Brute Session has three separate modes and each mode has its own wordlist library in **Wordlists / Config**. To import a file, open **Wordlists / Config**, find the matching **Directory**, **DNS Subdomain**, or **VHost Wordlists** section, then select **Import file**. The file is registered under its filename (a suffix is added if the name already exists) and becomes available in that mode's wordlist selector in **Brute Session**. You can also enter a custom name and file path and use **Add**. Supported filters are `.txt`, `.list`, and `.lst`; blank lines and lines beginning with `#` are ignored. Imported file paths are stored in the local ReconWeave config; the list files are not copied into the project. Existing saved DNS/Subdomain wordlists are copied into the new VHost library on first launch after this update.
+Large wordlists are streamed line-by-line with a bounded 4 KB line buffer. Lines longer than 512 characters are rejected as candidates, oversized lines are skipped, each load stops after 2 million lines, and a brute run retains at most 100,000 validated candidates. The **Test** buttons count and validate entries on a background worker, so loading a large file does not block the Tkinter interface or create one giant in-memory string/list. Compatibility loader methods are also capped at 100,000 entries.
+
+- **Directory Brute:** Uses the Directory wordlist library. In **Brute Session → Directory Brute**, select its wordlist and set **Extensions** to values such as `php,html,txt` to generate `index.php`, `index.html`, and `index.txt`. **Append trailing /** adds a slash to each generated path. The maximum word count applies after variants are generated.
+- **DNS Subdomain Brute:** Uses its own DNS wordlist library. Entries should be hostname labels such as `www` or `api`; ReconWeave appends the derived domain and checks candidate hostnames within the configured target's estimated domain scope. The base is derived from **Target Configuration**.
+- **VHost Brute:** Uses its own VHost wordlist library and sends validated candidates as the HTTP `Host` header while keeping the network destination fixed to the configured target. It does not resolve each candidate as a separate destination.
+
+#### VHost append-domain and filters
+
+- **Append domain** is enabled by default to preserve the previous ReconWeave behavior. When enabled, a wordlist entry `front` and domain `target_thm_room.com` produce the preview pattern `$payload$.target_thm_room.com` and the candidate Host value `front.target_thm_room.com`. `$payload$` is a placeholder for each wordlist entry, not literal text to put in the file. The `target_thm_room.com` name here illustrates the pattern; actual hostnames must use valid DNS labels (for example, `target-thm-room.com`), so underscores are not accepted in ordinary hostname labels.
+- Turn **Append domain** off when the VHost wordlist already contains fully qualified hostnames, such as `front.target-thm-room.com`. With append disabled, entries outside the selected domain suffix are discarded.
+- For a DNS target, the domain is derived from the configured target; you may select the target hostname, its derived registrable domain, or a hostname beneath that registrable domain. For an IP target, enter the authorised DNS domain explicitly in the **Domain** field. In both cases, the domain is used to build Host header candidates only; the network destination remains the configured target URL/IP.
+- **Exclude status** accepts comma-separated codes or ranges, for example `404,500-599`. **Exclude response length** accepts comma-separated sizes or ranges, for example `1200-1500`. **Adjust length by hostname size** subtracts the candidate hostname length before applying the configured length exclusion, similar to Gobuster's VHost option.
+- For HTTPS targets configured by DNS name, TLS SNI remains the configured target hostname; changing the HTTP `Host` header does not change SNI. With an IP target, entering a VHost domain still changes only the HTTP Host header. Virtual hosts that require a separate SNI name may not be identified. Automatic wildcard-response baseline suppression is not included.
+
+Sequential or parallel checks use the shared request delay, concurrency, timeout, proxy, and interesting-status settings. Brute results support case-insensitive string search, mode filtering, HTTP status/status-class filtering, and JSON or text export. Crawl results support string search, category filtering, and HTTP status-class filtering (for result types that include a status). Copy a generated `ffuf` command from the context menu; review the command and scope before running it.
 
 Parallel mode can create significant request bursts even when a per-worker delay is set. Use conservative settings against shared or production systems. The bundled root-domain logic is a **best-effort heuristic**, not a complete Public Suffix List. Be especially careful with country-code suffixes and multi-tenant hosting domains. When uncertain, disable subdomain expansion and use an explicit host allowlist.
 
 ### Results, visualisation, and export
 
-- Tabs: **Crawl**, **Results & Headers**, **Content Search**, **Brute Session**, **OSINT & Dorking**, **Secrets & Creds**, **Wordlists / Config**, and **Graph & Tree View**.
+- A left-side workspace navigation for **Crawl & Target**, **Results & Headers**, **Content Search**, **Brute Session**, **OSINT & Dorking**, **Secrets & Creds**, **Wordlists / Config**, and **Graph & Tree View**.
 - Dark, Light, and Cyber interface themes.
 - JSON exports for crawl, saved content, brute, and secret results; URL-list, Graphviz DOT, and Mermaid exports for visualisation.
 
@@ -121,7 +130,6 @@ The accompanying `test_reconweave.py` exercises URL normalization, scheme/port s
 
 ```bash
 python -m unittest -v test_reconweave.py
-python -m unittest -v test_vhost_features.py
 python -m py_compile main.py
 ```
 
@@ -132,7 +140,6 @@ ReconWeave/
 ├── main.py              # Desktop application
 ├── README.md            # Project documentation
 ├── test_reconweave.py   # Existing local regression tests
-├── test_vhost_features.py # Local VHost and HTTP Host-header tests
 └── LICENSE              # Include the repository's actual license file
 ```
 
